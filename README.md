@@ -1,39 +1,22 @@
-# Tendermint KMS 🔐
+# Vsign KMS 🔐
 
-[![Crate][crate-image]][crate-link]
 [![Build Status][build-image]][build-link]
 [![Apache 2.0 Licensed][license-image]][license-link]
 ![MSRV][rustc-image]
 
-Key Management System for [CometBFT] (formerly [Tendermint]) applications such
-as [Cosmos Validators].
+Key Management System for Validator Signers CometBFT and Tendermint 2 chains.
 
-Provides isolated, optionally HSM-backed signing key management for Tendermint
-applications including validators, oracles, IBC relayers, and other transaction
-signing applications.
+Unlike the original [tmkms](github.com/iqlusioninc/tmkms), this fork is
+designed to be used strictly for validator signing service, and should
+transfer all signing to a Vault or Open Bao, and from there abstract
+signing for the KMS and leave the signing to specialized secrets and signing services.
 
 ## About
 
-This repository contains `tmkms`, a key management service intended to be deployed
-in conjunction with [Tendermint] applications (ideally on separate physical hosts)
-which provides the following:
-
-- **High-availability** access to validator signing keys
-- **Double-signing** prevention even in the event the validator process is compromised
-- **Hardware security module** storage for validator keys which can survive host compromise
-
-### Double Signing / High Availability
-
-Tendermint KMS implements double signing detection, providing an additional
-layer of protection for validators to avoid being slashed.
-
-It has undergone some testing, however we do not (yet) recommend using the KMS
-in conjunction with multiple simultaneously active validators on the same
-network for prolonged periods of time.
-
-In particular, there is presently **no double signing defense** in the case
-that multiple KMS instances are running simultaneously and connecting to
-multiple validators on the same network.
+This repository contains `vsignd`, a key management service intended to be deployed
+in conjunction with CometBFT or Tendermint 2 chaind applications.
+Always try to run `vsignd` on separate physical hosts that has no virtualization,
+and has no SWAP enabled.
 
 ## Signing Providers
 
@@ -43,25 +26,33 @@ instructions on how to build Tendermint KMS).
 
 The following signing backend providers are presently supported:
 
-#### Hardware Security Modules (recommended)
-- [FortanixDSM](./README.fortanixdsm.md) (gated under the `fortanixdsm` cargo feature.
-  See [README.fortanixdsm.md](./README.fortanixdsm.md)
-- [YubiHSM2] (gated under the `yubihsm` cargo feature. See [README.yubihsm.md][yubihsm2])
-- [Ledger] (gated under the `ledger` cargo feature)
+### Remote Key Management Services
 
-#### Software-Only (not recommended)
+- [HashiCorp Vault / OpenBao](./README.vault.md) transit engine (gated under the
+  `vault` cargo feature). The key lives in a self-hosted Vault or OpenBao server,
+  and the KMS host only holds a credential that can request signatures.
+  See [README.vault.md](./README.vault.md).
+  Depending on the setup it can be it can be as safe or worse than HSM.
+  Still better than softsign. Check docs for clearer instructions.
 
-- `softsign` backend which uses [ed25519-dalek]
+### Software-Only
+
+- `softsign` backend which uses [ed25519-dalek] useful for testing,
+  kinda not recommended, but still better if you want to have remote
+  signer than having the keys on the same host as the validator. This is gated under
+  the `softsign` cargo feature. See [README.softsign.md](./README.softsign.md).
+  However in this repo this won't be maintained so better go to tmkms or use the
+  vault variant.
 
 ## Supported Platforms
 
-`tmkms` should build on any [supported Rust platform] which is also supported
+`vsignd` should build on any [supported Rust platform] which is also supported
 by [libusb], however there are some platforms which meet those criteria which
 are unsuitable for cryptography purposes due to lack of constant-time CPU
 instructions. Below are some of the available tier 1, 2, and 3 Rust platforms
 which meet our minimum criteria for KMS use.
 
-NOTE: `tmkms` is presently tested on Linux/x86_64. We don't otherwise guarantee
+NOTE: `vsignd` is presently tested on Linux/x86_64. We don't otherwise guarantee
 support for any of the platforms below, but they theoretically meet the necessary
 prerequisites for support.
 
