@@ -12,6 +12,9 @@ pub mod yubihsm;
 #[cfg(feature = "fortanixdsm")]
 pub mod fortanixdsm;
 
+#[cfg(feature = "vault")]
+pub mod vault;
+
 use std::fmt::{self, Display};
 
 /// Enumeration of signing key providers
@@ -32,6 +35,10 @@ pub enum SigningProvider {
     /// Fortanix DSM signer
     #[cfg(feature = "fortanixdsm")]
     FortanixDsm,
+
+    /// HashiCorp Vault / OpenBao transit signer
+    #[cfg(feature = "vault")]
+    Vault,
 }
 
 impl Display for SigningProvider {
@@ -48,6 +55,9 @@ impl Display for SigningProvider {
 
             #[cfg(feature = "fortanixdsm")]
             SigningProvider::FortanixDsm => write!(f, "fortanixdsm"),
+
+            #[cfg(feature = "vault")]
+            SigningProvider::Vault => write!(f, "vault"),
         }
     }
 }

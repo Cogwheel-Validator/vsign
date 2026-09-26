@@ -7,11 +7,12 @@
     feature = "softsign",
     feature = "yubihsm",
     feature = "ledger",
-    feature = "fortanixdsm"
+    feature = "fortanixdsm",
+    feature = "vault"
 )))]
 compile_error!(
     "please enable one of the following backends with cargo's --features argument: \
-     yubihsm, ledgertm, softsign, fortanixdsm (e.g. --features=yubihsm)"
+     yubihsm, ledgertm, softsign, fortanixdsm, vault (e.g. --features=yubihsm)"
 );
 
 pub mod application;

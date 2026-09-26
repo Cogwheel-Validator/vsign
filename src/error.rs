@@ -94,6 +94,11 @@ pub enum ErrorKind {
     #[error("verification failed")]
     VerificationError,
 
+    /// HashiCorp Vault / OpenBao related error
+    #[cfg(feature = "vault")]
+    #[error("Vault error")]
+    VaultError,
+
     /// YubiHSM-related errors
     #[cfg(feature = "yubihsm")]
     #[error("YubiHSM error")]

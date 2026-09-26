@@ -6,6 +6,8 @@ pub mod fortanixdsm;
 pub mod ledgertm;
 #[cfg(feature = "softsign")]
 pub mod softsign;
+#[cfg(feature = "vault")]
+pub mod vault;
 #[cfg(feature = "yubihsm")]
 pub mod yubihsm;
 
@@ -15,6 +17,8 @@ use self::fortanixdsm::FortanixDsmConfig;
 use self::ledgertm::LedgerTendermintConfig;
 #[cfg(feature = "softsign")]
 use self::softsign::SoftsignConfig;
+#[cfg(feature = "vault")]
+use self::vault::VaultConfig;
 #[cfg(feature = "yubihsm")]
 use self::yubihsm::YubihsmConfig;
 
@@ -44,6 +48,11 @@ pub struct ProviderConfig {
     #[cfg(feature = "fortanixdsm")]
     #[serde(default)]
     pub fortanixdsm: Vec<FortanixDsmConfig>,
+
+    /// HashiCorp Vault / OpenBao transit provider configurations
+    #[cfg(feature = "vault")]
+    #[serde(default)]
+    pub vault: Vec<VaultConfig>,
 }
 
 /// Types of cryptographic keys

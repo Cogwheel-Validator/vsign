@@ -1,12 +1,10 @@
 [package]
-name = "tmkms"
+name = "vsign"
 description = """
-Tendermint Key Management System: provides isolated, optionally HSM-backed
-signing key management for Tendermint applications including validators,
-oracles, IBC relayers, and other transaction signing applications
+Vsign is a Key management system that relies on using Vault/Open Bao as a signer,
+while the vsign tracks the state of the keys and the signing requests.
 """
-version = "0.15.0"
-authors = ["Tony Arcieri <tony@iqlusion.io>", "Ismail Khoffi <Ismail.Khoffi@gmail.com>"]
+version = "0.1.0"
 license = "Apache-2.0"
 repository = "https://github.com/iqlusioninc/tmkms/"
 readme = "README.md"
@@ -17,6 +15,7 @@ rust-version = "1.85"
 
 [dependencies]
 abscissa_core = "0.9"
+base64 = { version = "0.22", optional = true }
 bytes = "1"
 chrono = "0.4"
 clap = "4"
@@ -46,6 +45,7 @@ subtle = "2"
 subtle-encoding = { version = "0.5", features = ["bech32-preview"] }
 tempfile = "3"
 thiserror = "1"
+ureq = { version = "3", default-features = false, features = ["rustls", "json"], optional = true }
 url = { version = "2.2.2", features = ["serde"], optional = true }
 uuid = { version = "1", features = ["serde"], optional = true }
 wait-timeout = "0.2"
@@ -62,6 +62,7 @@ softsign = []
 yubihsm-mock = ["yubihsm/mockhsm"]
 yubihsm-server = ["yubihsm/http-server", "rpassword"]
 fortanixdsm = ["elliptic-curve", "sdkms", "url", "uuid"]
+vault = ["base64", "ureq", "url"]
 
 # Enable integer overflow checks in release builds for security reasons
 [profile.release]

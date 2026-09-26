@@ -3,13 +3,13 @@
 use crate::cli;
 use abscissa_core::Config;
 use std::{ffi::OsStr, fs};
-use tmkms::{commands::init::networks::Network, config::KmsConfig};
+use vsign::{commands::init::networks::Network, config::KmsConfig};
 
 #[test]
 fn test_command() {
     let parent_dir = tempfile::tempdir().unwrap();
 
-    let output_dir = parent_dir.path().join("tmkms");
+    let output_dir = parent_dir.path().join("vsignd");
     assert!(!output_dir.exists());
 
     // Network names to test with
@@ -28,7 +28,7 @@ fn test_command() {
     assert!(result.status.success());
 
     // Ensure generated configuration file parses
-    let kms_config_path = output_dir.join("tmkms.toml");
+    let kms_config_path = output_dir.join("vsign.toml");
     let kms_config = KmsConfig::load_toml(fs::read_to_string(kms_config_path).unwrap()).unwrap();
 
     // Ensure all expected chain IDs are present

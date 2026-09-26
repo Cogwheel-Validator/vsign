@@ -12,7 +12,7 @@ use std::{
     process::{Child, Command},
 };
 use tempfile::NamedTempFile;
-use tmkms::{
+use vsign::{
     config::provider::KeyType,
     connection::Connection,
     connection::unix::UnixConnection,
@@ -25,7 +25,7 @@ use tmkms::{
 mod cli;
 
 /// Path to the KMS executable
-const KMS_EXE_PATH: &str = "target/debug/tmkms";
+const KMS_EXE_PATH: &str = "target/debug/vsignd";
 
 /// Path to the example validator signing key
 const SIGNING_ED25519_KEY_PATH: &str = "tests/support/signing_ed25519.key";
@@ -263,17 +263,17 @@ impl WriteMsg<proto::privval::Message> for ProtocolTester {
 
 /// Get the Ed25519 signing keypair used by the tests
 fn test_ed25519_signing_keypair() -> ed25519::SigningKey {
-    tmkms::key_utils::load_signing_key(signing_key_path(&KeyType::Consensus)).unwrap()
+    vsign::key_utils::load_signing_key(signing_key_path(&KeyType::Consensus)).unwrap()
 }
 
 /// Get the Ed25519 identity keypair used by the tests
 fn test_ed25519_identity_keypair() -> ed25519_dalek::SigningKey {
-    tmkms::key_utils::load_identity_key(signing_key_path(&KeyType::Consensus)).unwrap()
+    vsign::key_utils::load_identity_key(signing_key_path(&KeyType::Consensus)).unwrap()
 }
 
 /// Get the Secp256k1 signing keypair used by the tests
 fn test_secp256k1_keypair() -> (k256::ecdsa::SigningKey, k256::ecdsa::VerifyingKey) {
-    tmkms::key_utils::load_base64_secp256k1_key(signing_key_path(&KeyType::Account)).unwrap()
+    vsign::key_utils::load_base64_secp256k1_key(signing_key_path(&KeyType::Account)).unwrap()
 }
 
 fn signing_key_path(key_type: &KeyType) -> &'static str {
