@@ -11,9 +11,6 @@ use super::KMS_EXE_PATH;
 mod init;
 mod version;
 
-#[cfg(feature = "yubihsm")]
-mod yubihsm;
-
 /// Run the `tmkms` CLI command with the given arguments
 pub fn run<I, S>(args: I) -> Output
 where

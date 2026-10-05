@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request: { }
   push:
-    branches: main
+    branches: [main]
 
 env:
   CARGO_INCREMENTAL: 0
@@ -31,12 +31,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ matrix.toolchain }}
-      - run: sudo apt-get update && sudo apt-get install libudev-dev
       - run: cargo build --no-default-features --features softsign --release
-      - run: cargo build --features=yubihsm --release
-      - run: cargo build --features=yubihsm-server --release
-      - run: cargo build --features=ledger --release
-      - run: cargo build --features=yubihsm-server,ledger,softsign --release
+      - run: cargo build --features=vault --release
 
   test:
     strategy:

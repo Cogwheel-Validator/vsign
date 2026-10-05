@@ -41,11 +41,6 @@ pub enum ErrorKind {
     #[error("requested signature above stop height")]
     ExceedMaxHeight,
 
-    /// Fortanix DSM related error
-    #[cfg(feature = "fortanixdsm")]
-    #[error("Fortanix DSM error")]
-    FortanixDsmError,
-
     /// Error running a subcommand to update chain state
     #[error("subcommand hook failed")]
     HookError,
@@ -98,11 +93,6 @@ pub enum ErrorKind {
     #[cfg(feature = "vault")]
     #[error("Vault error")]
     VaultError,
-
-    /// YubiHSM-related errors
-    #[cfg(feature = "yubihsm")]
-    #[error("YubiHSM error")]
-    YubihsmError,
 
     /// Protobuf encoding error
     #[error("protobuf error")]

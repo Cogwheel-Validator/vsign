@@ -10,10 +10,10 @@ use self::{chain::ChainConfig, provider::ProviderConfig};
 use serde::Deserialize;
 
 /// Environment variable containing path to config file
-pub const CONFIG_ENV_VAR: &str = "TMKMS_CONFIG_FILE";
+pub const CONFIG_ENV_VAR: &str = "VSIGN_CONFIG_FILE";
 
 /// Name of the KMS configuration file
-pub const CONFIG_FILE_NAME: &str = "tmkms.toml";
+pub const CONFIG_FILE_NAME: &str = "vsign.toml";
 
 /// KMS configuration (i.e. TOML file parsed with serde)
 #[derive(Default, Deserialize, Debug)]

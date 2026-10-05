@@ -219,15 +219,6 @@ pub fn load_config(registry: &mut chain::Registry, config: &ProviderConfig) -> R
     #[cfg(feature = "softsign")]
     providers::softsign::init(registry, &config.softsign)?;
 
-    #[cfg(feature = "yubihsm")]
-    providers::yubihsm::init(registry, &config.yubihsm)?;
-
-    #[cfg(feature = "ledger")]
-    providers::ledgertm::init(registry, &config.ledgertm)?;
-
-    #[cfg(feature = "fortanixdsm")]
-    providers::fortanixdsm::init(registry, &config.fortanixdsm)?;
-
     #[cfg(feature = "vault")]
     providers::vault::init(registry, &config.vault)?;
 

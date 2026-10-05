@@ -3,16 +3,10 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs, rust_2018_idioms, unused_qualifications)]
 
-#[cfg(not(any(
-    feature = "softsign",
-    feature = "yubihsm",
-    feature = "ledger",
-    feature = "fortanixdsm",
-    feature = "vault"
-)))]
+#[cfg(not(any(feature = "softsign", feature = "vault")))]
 compile_error!(
     "please enable one of the following backends with cargo's --features argument: \
-     yubihsm, ledgertm, softsign, fortanixdsm, vault (e.g. --features=yubihsm)"
+     softsign or vault (e.g. --features=vault)"
 );
 
 pub mod application;
@@ -29,9 +23,6 @@ pub mod privval;
 pub mod proto;
 pub mod rpc;
 pub mod session;
-
-#[cfg(feature = "yubihsm")]
-pub mod yubihsm;
 
 pub use crate::application::KmsApplication;
 
