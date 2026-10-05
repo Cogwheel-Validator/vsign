@@ -5,13 +5,12 @@ use cometbft_p2p::{self as p2p, IdentitySecret, PublicKey, ReadMsg, SecretConnec
 use rand::Rng;
 use signature::Verifier;
 use std::{
-    fs,
-    io::{self, Cursor, Write},
+    io::{Cursor, Write},
     net::{TcpListener, TcpStream},
     os::unix::net::{UnixListener, UnixStream},
     process::{Child, Command},
 };
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempDir};
 use vsign::{
     config::provider::KeyType,
     connection::Connection,
@@ -74,6 +73,9 @@ struct KmsProcess {
 
     /// A socket to KMS process
     socket: KmsSocket,
+
+    /// Directory holding this process's own state file (and its lock), removed on drop
+    _state_dir: TempDir,
 }
 
 impl KmsProcess {
@@ -81,7 +83,8 @@ impl KmsProcess {
     pub fn create_tcp(key_type: &KeyType) -> Self {
         // Generate a random port and a config file
         let port: u16 = rand::thread_rng().gen_range(60000..=65535);
-        let config = KmsProcess::create_tcp_config(port, key_type);
+        let state_dir = TempDir::new().unwrap();
+        let config = KmsProcess::create_tcp_config(port, key_type, &state_dir);
 
         // Listen on a random port
         let listener = TcpListener::bind(format!("{}:{}", "127.0.0.1", port)).unwrap();
@@ -93,6 +96,7 @@ impl KmsProcess {
         Self {
             process,
             socket: KmsSocket::TCP(socket),
+            _state_dir: state_dir,
         }
     }
 
@@ -103,7 +107,8 @@ impl KmsProcess {
         let letter: char = rng.gen_range(b'a'..=b'z') as char;
         let number: u32 = rng.gen_range(0..=999999);
         let socket_path = format!("/tmp/tmkms-{letter}{number:06}.sock");
-        let config = KmsProcess::create_unix_config(&socket_path, key_type);
+        let state_dir = TempDir::new().unwrap();
+        let config = KmsProcess::create_unix_config(&socket_path, key_type, &state_dir);
 
         // Start listening for connections via the Unix socket
         let listener = UnixListener::bind(socket_path).unwrap();
@@ -116,12 +121,14 @@ impl KmsProcess {
         Self {
             process,
             socket: KmsSocket::UNIX(socket),
+            _state_dir: state_dir,
         }
     }
 
     /// Create a config file for a TCP KMS and return its path
-    fn create_tcp_config(port: u16, key_type: &KeyType) -> NamedTempFile {
+    fn create_tcp_config(port: u16, key_type: &KeyType, state_dir: &TempDir) -> NamedTempFile {
         let mut config_file = NamedTempFile::new().unwrap();
+        let state_file = state_dir.path().join("priv_validator_state.json");
         let pub_key = test_ed25519_signing_keypair().verifying_key();
         let peer_id = PublicKey::from(pub_key).peer_id();
 
@@ -131,6 +138,7 @@ impl KmsProcess {
             [[chain]]
             id = "test_chain_id"
             key_format = {{ type = "bech32", account_key_prefix = "cosmospub", consensus_key_prefix = "cosmosvalconspub" }}
+            state_file = "{}"
 
             [[validator]]
             addr = "tcp://{}@127.0.0.1:{}"
@@ -145,22 +153,29 @@ impl KmsProcess {
             path = "{}"
             key_type = "{}"
         "#,
-            &peer_id.to_string(), port, signing_key_path(key_type), key_type
+            state_file.display(), &peer_id.to_string(), port, signing_key_path(key_type), key_type
         ).unwrap();
 
         config_file
     }
 
     /// Create a config file for a UNIX KMS and return its path
-    fn create_unix_config(socket_path: &str, key_type: &KeyType) -> NamedTempFile {
+    fn create_unix_config(
+        socket_path: &str,
+        key_type: &KeyType,
+        state_dir: &TempDir,
+    ) -> NamedTempFile {
         let mut config_file = NamedTempFile::new().unwrap();
         let key_path = signing_key_path(key_type);
+        let state_file = state_dir.path().join("priv_validator_state.json");
+        let state_file = state_file.display();
         writeln!(
             config_file,
             r#"
             [[chain]]
             id = "test_chain_id"
             key_format = {{ type = "bech32", account_key_prefix = "cosmospub", consensus_key_prefix = "cosmosvalconspub" }}
+            state_file = "{state_file}"
 
             [[validator]]
             addr = "unix://{socket_path}"
@@ -232,13 +247,6 @@ impl Drop for ProtocolTester {
     fn drop(&mut self) {
         self.tcp_device.process.kill().unwrap();
         self.unix_device.process.kill().unwrap();
-
-        match fs::remove_file("test_chain_id_priv_validator_state.json") {
-            Err(ref e) if e.kind() != io::ErrorKind::NotFound => {
-                panic!("{}", e);
-            }
-            _ => (),
-        }
     }
 }
 
