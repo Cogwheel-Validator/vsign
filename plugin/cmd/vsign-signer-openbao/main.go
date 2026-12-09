@@ -1,13 +1,12 @@
 // Command vsign-signer-openbao is the vsign signer plugin for OpenBao.
 //
 // Everything below is glue between the signer package and the OpenBao SDK.
-// cmd/vsign-signer-vault is the same file for the Vault SDK; the two differ
-// only in their imports and in how Update is implemented.
 package main
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 
 	"github.com/openbao/openbao/sdk/v2/framework"
@@ -33,6 +32,13 @@ func main() {
 }
 
 func factory(ctx context.Context, conf *logical.BackendConfig) (logical.Backend, error) {
+	env, err := conf.System.PluginEnv(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("reading the server version: %w", err)
+	}
+	if err := signer.CheckServerVersion(env.VaultVersion); err != nil {
+		return nil, err
+	}
 	core := signer.New()
 	b := &framework.Backend{
 		Help:           signer.Help,

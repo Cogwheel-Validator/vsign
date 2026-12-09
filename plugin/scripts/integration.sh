@@ -1,36 +1,30 @@
 #!/usr/bin/env bash
-# Loads the signer plugin into a real OpenBao or Vault server and checks the
+# Loads the signer plugin into a real OpenBao server and checks the
 # double-sign rules end to end.
 #
-#   scripts/integration.sh openbao            # server from a container image
-#   scripts/integration.sh vault
-#   scripts/integration.sh openbao /path/to/bao   # or a local server binary
+#   scripts/integration.sh                    # server from a container image
+#   scripts/integration.sh /path/to/bao       # or a local server binary
 #
 # VSIGN_RUST_CLIENT=1 also runs vsign's own client (the Rust side of this repo)
 # against the plugin; that needs cargo.
 #
-# Images: OPENBAO_IMAGE and VAULT_IMAGE. Container runtime: DOCKER (default
-# docker; podman works too).
+# Image: OPENBAO_IMAGE. Container runtime: DOCKER (default docker; podman
+# works too).
 #
-# OpenBao runs on Raft storage, so the transactional path is exercised. Vault
-# runs in dev mode.
+# OpenBao runs on Raft storage, so the transactional path is exercised, and is
+# restarted once to check that the state survives.
 set -euo pipefail
 
-usage="usage: integration.sh <openbao|vault> [server binary]"
-flavor="${1:?$usage}"
-case "$flavor" in
-  openbao) image="${OPENBAO_IMAGE:-openbao/openbao:2.7.2}"; binary=bao ;;
-  vault) image="${VAULT_IMAGE:-hashicorp/vault:2.2.1}"; binary=vault ;;
-  *) echo "$usage" >&2; exit 2 ;;
-esac
+image="${OPENBAO_IMAGE:-openbao/openbao:2.7.3}"
+binary=bao
 local_server=""
-[[ -n "${2:-}" ]] && local_server="$(realpath "$2")"
+[[ -n "${1:-}" ]] && local_server="$(realpath "$1")"
 docker="${DOCKER:-docker}"
 cd "$(dirname "$0")/.."
 
 work="$(mktemp -d)"
 port=$((20000 + RANDOM % 20000))
-plugin="vsign-signer-$flavor"
+plugin="vsign-signer-openbao"
 container="vsign-signer-test-$port"
 server_pid=""
 token=""
@@ -79,12 +73,7 @@ cluster_addr     = "http://$cluster"
 plugin_directory = "$root/plugins"
 CFG
 
-if [[ "$flavor" == openbao ]]; then
-  server_args=(server "-config=$root/config.hcl")
-else
-  server_args=(server -dev -dev-root-token-id=root "-dev-listen-address=$listen" "-dev-plugin-dir=$root/plugins")
-  token=root
-fi
+server_args=(server "-config=$root/config.hcl")
 
 server_log() {
   if [[ -n "$local_server" ]]; then tail -20 "$work/server.log"; else "$docker" logs --tail 20 "$container" 2>&1; fi
@@ -127,10 +116,10 @@ stop_server() {
 # cli runs the server's own CLI against it, locally or inside the container.
 cli() {
   if [[ -n "$local_server" ]]; then
-    VAULT_ADDR="$addr" BAO_ADDR="$addr" VAULT_TOKEN="$token" BAO_TOKEN="$token" "$local_server" "$@"
+    BAO_ADDR="$addr" BAO_TOKEN="$token" "$local_server" "$@"
   else
-    "$docker" exec -i -e VAULT_ADDR=http://127.0.0.1:8200 -e BAO_ADDR=http://127.0.0.1:8200 \
-      -e "VAULT_TOKEN=$token" -e "BAO_TOKEN=$token" "$container" "$binary" "$@"
+    "$docker" exec -i -e BAO_ADDR=http://127.0.0.1:8200 -e "BAO_TOKEN=$token" \
+      "$container" "$binary" "$@"
   fi
 }
 
@@ -175,11 +164,9 @@ precommit_102=6f080211660000000000000022480a20ababababababababababababababababab
 extension=240a03657874116400000000000000190200000000000000220b636f736d6f736875622d34
 
 start_server
-if [[ "$flavor" == openbao ]]; then
-  init="$(cli operator init -key-shares=1 -key-threshold=1 -format=json)"
-  token="$(jq -r .root_token <<<"$init")"
-  unseal
-fi
+init="$(cli operator init -key-shares=1 -key-threshold=1 -format=json)"
+token="$(jq -r .root_token <<<"$init")"
+unseal
 
 echo "== register and mount ($(cli version))"
 cli plugin register -sha256="$sha" -version=v0.0.0-dev secret "$plugin" > /dev/null
@@ -323,7 +310,7 @@ if [[ -n "${VSIGN_RUST_CLIENT:-}" ]]; then
   (umask 077 && printf '%s' "$token" > "$work/token")
   (cd .. && VSIGN_SIGNER_ADDR="$addr" VSIGN_SIGNER_TOKEN_FILE="$work/token" VSIGN_SIGNER_KEY=rust \
     VSIGN_SIGNER_CHAIN=rust-test-1 \
-    cargo test --quiet --features vault --lib -- --ignored live_signer_plugin > "$work/rust.log" 2>&1) \
+    cargo test --quiet --features openbao --lib -- --ignored live_signer_plugin > "$work/rust.log" 2>&1) \
     || fail "Rust client test failed:
 $(tail -30 "$work/rust.log")"
   [[ "$(cli read -format=json signer/state/rust-test-1 | jq -r '.data | "\(.seq) \(.height) \(.step)"')" == "4 11 prevote" ]] \
@@ -332,10 +319,10 @@ $(tail -30 "$work/rust.log")"
   echo "== vsignd binary, 'signer adopt' and a validator connection against the plugin"
   cli write signer/keys/rust2 chain_id=rust-test-2 > /dev/null
   cli write signer/init/rust-test-2 min_height=1 > /dev/null
-  (cd .. && cargo build --quiet --features vault,softsign > "$work/rust.log" 2>&1 \
+  (cd .. && cargo build --quiet --features openbao,softsign > "$work/rust.log" 2>&1 \
     && VSIGN_SIGNER_ADDR="$addr" VSIGN_SIGNER_TOKEN_FILE="$work/token" VSIGN_SIGNER_KEY=rust2 \
       VSIGN_SIGNER_CHAIN=rust-test-2 \
-      cargo test --quiet --features vault,softsign --test integration -- --ignored live_signer_plugin >> "$work/rust.log" 2>&1) \
+      cargo test --quiet --features openbao,softsign --test integration -- --ignored live_signer_plugin >> "$work/rust.log" 2>&1) \
     || fail "vsignd end-to-end test failed:
 $(tail -40 "$work/rust.log")"
   entry="$(cli read -format=json signer/history/rust-test-2 | jq -c '.data.entries')"
@@ -343,18 +330,16 @@ $(tail -40 "$work/rust.log")"
     || fail "plugin history after the vsignd test: $entry"
 fi
 
-if [[ "$flavor" == openbao ]]; then
-  echo "== state survives a restart"
-  stop_server
-  start_server
-  unseal
-  for _ in $(seq 100); do
-    cli read -format=json signer/state/cosmoshub-4 > "$work/state.json" 2> /dev/null && break
-    sleep 0.2
-  done
-  [[ "$(jq -r '.data | "\(.seq) \(.height) \(.floor_height)"' "$work/state.json")" == "3 101 500" ]] \
-    || fail "state after restart: $(cat "$work/state.json")"
-  refused "below the floor" "$precommit_101"
-fi
+echo "== state survives a restart"
+stop_server
+start_server
+unseal
+for _ in $(seq 100); do
+  cli read -format=json signer/state/cosmoshub-4 > "$work/state.json" 2> /dev/null && break
+  sleep 0.2
+done
+[[ "$(jq -r '.data | "\(.seq) \(.height) \(.floor_height)"' "$work/state.json")" == "3 101 500" ]] \
+  || fail "state after restart: $(cat "$work/state.json")"
+refused "below the floor" "$precommit_101"
 
-echo "PASS ($flavor)"
+echo "PASS"
