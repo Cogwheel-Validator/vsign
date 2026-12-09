@@ -1,4 +1,4 @@
-//! Tendermint Key Management System
+//! vsign: CometBFT key management with the OpenBao signer plugin
 
 #![deny(unsafe_code)]
 #![warn(missing_docs, rust_2018_idioms, unused_qualifications)]
@@ -9,7 +9,9 @@ compile_error!(
      softsign or openbao (e.g. --features=openbao)"
 );
 
-pub mod application;
+#[macro_use]
+mod macros;
+
 pub mod chain;
 pub mod client;
 pub mod commands;
@@ -23,8 +25,7 @@ pub mod privval;
 pub mod proto;
 pub mod rpc;
 pub mod session;
-
-pub use crate::application::KmsApplication;
+pub mod terminal;
 
 // Map type used within this application
 use std::collections::BTreeMap as Map;

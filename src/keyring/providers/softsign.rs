@@ -11,7 +11,6 @@ use crate::{
     error::{Error, ErrorKind::*},
     key_utils,
     keyring::{self, SigningProvider, ed25519},
-    prelude::*,
 };
 use cometbft::{CometbftKey, PrivateKey};
 use cometbft_config::PrivValidatorKey;

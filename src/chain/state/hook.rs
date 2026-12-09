@@ -3,7 +3,6 @@
 use crate::{
     config::chain::HookConfig,
     error::{Error, ErrorKind::HookError},
-    prelude::*,
 };
 use cometbft::block;
 use serde::Deserialize;

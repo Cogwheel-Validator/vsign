@@ -1,7 +1,9 @@
 //! Error types
 
-use crate::{chain, prelude::*};
-use abscissa_core::error::{BoxError, Context};
+mod context;
+
+use crate::chain;
+pub use self::context::{BoxError, Context, Message};
 use std::{
     any::Any,
     fmt::{self, Display},

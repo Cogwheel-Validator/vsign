@@ -1,12 +1,11 @@
 //! Provide the version
 
 use crate::prelude::*;
-use abscissa_core::Command;
 use clap::Parser;
 use std::{option_env, process};
 
 /// The `version` command
-#[derive(Command, Debug, Default, Parser)]
+#[derive(Debug, Default, Parser)]
 pub struct VersionCommand {}
 
 impl Runnable for VersionCommand {

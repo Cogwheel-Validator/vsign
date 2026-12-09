@@ -3,7 +3,6 @@
 use crate::{
     error::{Error, ErrorKind::*},
     keyring::ed25519,
-    prelude::*,
 };
 use k256::ecdsa;
 use rand_core::{OsRng, RngCore};
@@ -13,7 +12,7 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::Path,
 };
-use subtle_encoding::base64;
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use zeroize::Zeroizing;
 
 /// File permissions for secret data
@@ -32,7 +31,7 @@ pub fn load_base64_secret(path: impl AsRef<Path>) -> Result<Zeroizing<Vec<u8>>, 
     })?);
 
     // TODO(tarcieri): constant-time string trimming
-    let data = Zeroizing::new(base64::decode(base64_data.trim_end()).map_err(|e| {
+    let data = Zeroizing::new(BASE64.decode(base64_data.trim_end()).map_err(|e| {
         format_err!(
             IoError,
             "can't decode key from `{}`: {}",
@@ -84,7 +83,7 @@ pub fn load_base64_secp256k1_key(
 
 /// Store Base64-encoded secret data at the given path
 pub fn write_base64_secret(path: impl AsRef<Path>, data: &[u8]) -> Result<(), Error> {
-    let base64_data = Zeroizing::new(base64::encode(data));
+    let base64_data = Zeroizing::new(BASE64.encode(data));
 
     OpenOptions::new()
         .create(true)
@@ -92,7 +91,7 @@ pub fn write_base64_secret(path: impl AsRef<Path>, data: &[u8]) -> Result<(), Er
         .truncate(true)
         .mode(SECRET_FILE_PERMS)
         .open(path.as_ref())
-        .and_then(|mut file| file.write_all(&base64_data))
+        .and_then(|mut file| file.write_all(base64_data.as_bytes()))
         .map_err(|e| {
             format_err!(
                 IoError,

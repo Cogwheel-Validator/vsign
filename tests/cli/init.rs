@@ -1,7 +1,6 @@
 //! Integration tests for the `init` subcommand
 
 use crate::cli;
-use abscissa_core::Config;
 use std::{ffi::OsStr, fs};
 use vsign::{commands::init::networks::Network, config::KmsConfig};
 
@@ -29,7 +28,7 @@ fn test_command() {
 
     // Ensure generated configuration file parses
     let kms_config_path = output_dir.join("vsign.toml");
-    let kms_config = KmsConfig::load_toml(fs::read_to_string(kms_config_path).unwrap()).unwrap();
+    let kms_config = KmsConfig::parse_toml(&fs::read_to_string(kms_config_path).unwrap()).unwrap();
 
     // Ensure all expected chain IDs are present
     assert_eq!(

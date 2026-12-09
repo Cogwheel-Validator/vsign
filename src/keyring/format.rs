@@ -2,7 +2,7 @@
 
 use cometbft::CometbftKey;
 use serde::{Deserialize, Serialize};
-use subtle_encoding::{base64, bech32};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 
 /// Protobuf [`Any`] type URL for Ed25519 public keys
 const ED25519_TYPE_URL: &str = "/cosmos.crypto.ed25519.PubKey";
@@ -42,7 +42,13 @@ impl Format {
                 consensus_key_prefix,
             } => match public_key {
                 CometbftKey::AccountKey(pk) => {
-                    bech32::encode(account_key_prefix, cometbft::account::Id::from(pk))
+                    let hrp = bech32::Hrp::parse(account_key_prefix)
+                        .expect("invalid bech32 account key prefix");
+                    bech32::encode::<bech32::Bech32>(
+                        hrp,
+                        cometbft::account::Id::from(pk).as_bytes(),
+                    )
+                    .expect("bech32 encoding error")
                 }
                 CometbftKey::ConsensusKey(pk) => pk.to_bech32(consensus_key_prefix),
             },
@@ -84,7 +90,31 @@ impl From<&cometbft::PublicKey> for PublicKeyJson {
         }
         .to_owned();
 
-        let key = String::from_utf8(base64::encode(public_key.to_bytes())).expect("UTF-8 error");
+        let key = BASE64.encode(public_key.to_bytes());
         PublicKeyJson { type_url, key }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bech32_account_keys_round_trip() {
+        let signing = k256::ecdsa::SigningKey::from_slice(&[0x42; 32]).unwrap();
+        let public_key =
+            cometbft::PublicKey::from_raw_secp256k1(&signing.verifying_key().to_sec1_bytes())
+                .unwrap();
+        let format = Format::Bech32 {
+            account_key_prefix: "cosmos".to_owned(),
+            consensus_key_prefix: "cosmosvalconspub".to_owned(),
+        };
+
+        let encoded = format.serialize(CometbftKey::AccountKey(public_key));
+        let (hrp, data) = bech32::decode(&encoded).unwrap();
+
+        assert!(encoded.starts_with("cosmos1"), "{encoded}");
+        assert_eq!(hrp.as_str(), "cosmos");
+        assert_eq!(data, cometbft::account::Id::from(public_key).as_bytes());
     }
 }

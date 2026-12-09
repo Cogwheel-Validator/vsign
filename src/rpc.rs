@@ -9,7 +9,6 @@ use cometbft::{Proposal, Vote, chain};
 use crate::{
     connection::Connection,
     error::{Error, ErrorKind},
-    prelude::*,
 };
 
 /// RPC requests to the KMS

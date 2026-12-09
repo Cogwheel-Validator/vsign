@@ -30,3 +30,10 @@ pub struct KmsConfig {
     #[serde(default)]
     pub validator: Vec<ValidatorConfig>,
 }
+
+impl KmsConfig {
+    /// Parse a configuration from TOML
+    pub fn parse_toml(toml: &str) -> Result<Self, String> {
+        toml::from_str(toml).map_err(|e| e.to_string())
+    }
+}

@@ -1,7 +1,6 @@
 //! `tmkms softsign import` command
 
 use crate::{config::provider::softsign::KeyFormat, key_utils, prelude::*};
-use abscissa_core::Command;
 use clap::Parser;
 use cometbft::PrivateKey;
 use cometbft_config::PrivValidatorKey;
@@ -9,10 +8,10 @@ use std::{path::PathBuf, process};
 
 /// `import` command: import a `priv_validator.json` formatted key and convert
 /// it into the raw format used by the softsign backend (by default)
-#[derive(Command, Debug, Default, Parser)]
+#[derive(Debug, Default, Parser)]
 pub struct ImportCommand {
     /// key format to import: 'json' or 'raw' (default 'json')
-    #[clap(short = 'f')]
+    #[arg(short = 'f')]
     format: Option<String>,
 
     /// [INPUT] and [OUTPUT] paths for key generation

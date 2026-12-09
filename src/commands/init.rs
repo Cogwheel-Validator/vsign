@@ -5,7 +5,6 @@ pub mod networks;
 
 use self::{config_builder::ConfigBuilder, networks::Network};
 use crate::{config::CONFIG_FILE_NAME, key_utils, prelude::*};
-use abscissa_core::Command;
 use clap::Parser;
 use std::{
     fs,
@@ -33,10 +32,10 @@ macro_rules! abort {
 }
 
 /// `init` subcommand
-#[derive(Command, Debug, Parser)]
+#[derive(Debug, Parser)]
 pub struct InitCommand {
     /// Tendermint networks to configure (comma separated)
-    #[clap(short = 'n', long = "networks")]
+    #[arg(short = 'n', long = "networks")]
     networks: Option<String>,
 
     /// path where config files should be generated

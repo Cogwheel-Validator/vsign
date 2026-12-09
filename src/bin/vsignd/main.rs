@@ -1,8 +1,10 @@
-//! Main entry point for the `vsign` executable
+//! Main entry point for the `vsignd` executable
 
-use vsign::application::APP;
+use clap::Parser;
+use vsign::{commands::KmsCommand, prelude::*, terminal};
 
-/// Boot the `vsign` application
 fn main() {
-    abscissa_core::boot(&APP);
+    let command = KmsCommand::parse();
+    terminal::init_logging(command.verbose());
+    command.run();
 }

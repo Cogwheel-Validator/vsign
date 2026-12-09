@@ -5,13 +5,12 @@ use crate::{
     Map,
     error::{Error, ErrorKind::*},
     keyring,
-    prelude::*,
 };
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use std::sync::RwLock;
 
 /// State of Tendermint blockchain networks
-pub static REGISTRY: Lazy<GlobalRegistry> = Lazy::new(GlobalRegistry::default);
+pub static REGISTRY: LazyLock<GlobalRegistry> = LazyLock::new(GlobalRegistry::default);
 
 /// Registry of blockchain networks known to the KMS
 #[derive(Default)]

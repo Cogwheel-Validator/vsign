@@ -12,7 +12,6 @@ use crate::{
     config::provider::openbao::{AuthConfig, OpenBaoConfig},
     error::{Error, ErrorKind::*},
     keyring::{SigningProvider, ed25519},
-    prelude::*,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
 use cometbft::{CometbftKey, PublicKey};

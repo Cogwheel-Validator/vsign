@@ -1,7 +1,6 @@
 //! `tmkms softsign keygen` subcommand
 
 use crate::{key_utils, prelude::*};
-use abscissa_core::Command;
 use clap::Parser;
 use k256::ecdsa;
 use rand_core::{OsRng, RngCore};
@@ -11,10 +10,10 @@ use std::{path::Path, path::PathBuf, process};
 pub const DEFAULT_KEY_TYPE: &str = "consensus";
 
 /// `keygen` command
-#[derive(Command, Debug, Default, Parser)]
+#[derive(Debug, Default, Parser)]
 pub struct KeygenCommand {
     /// type of key: 'account' or 'consensus' (default 'consensus')
-    #[clap(short = 't', long = "type")]
+    #[arg(short = 't', long = "type")]
     key_type: Option<String>,
 
     /// path where generated key should be created

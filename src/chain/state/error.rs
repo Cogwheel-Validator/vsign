@@ -1,6 +1,6 @@
 //! Error types regarding chain state (i.e. double signing)
 
-use abscissa_core::error::{BoxError, Context};
+use crate::error::{BoxError, Context};
 use std::fmt::{self, Display};
 use thiserror::Error;
 

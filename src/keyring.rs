@@ -15,9 +15,6 @@ use crate::{
 };
 use cometbft::{CometbftKey, account};
 
-/// File encoding for software-backed secret keys
-pub type SecretKeyEncoding = subtle_encoding::Base64;
-
 /// The result of signing a consensus message with whichever key the keyring holds.
 ///
 /// See [`ed25519::ConsensusSignature`] for the fields.

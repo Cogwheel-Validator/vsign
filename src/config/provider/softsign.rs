@@ -4,7 +4,6 @@ use super::KeyType;
 use crate::{
     chain,
     error::{Error, ErrorKind::ConfigError},
-    prelude::*,
 };
 use serde::Deserialize;
 use std::{
@@ -27,7 +26,7 @@ pub struct SoftsignConfig {
     pub key_format: Option<KeyFormat>,
 
     /// Path to a file containing a cryptographic key
-    // TODO: use `abscissa_core::Secret` to wrap this `PathBuf`
+    // TODO: wrap this `PathBuf` in a type that redacts it from `Debug` output
     pub path: SoftPrivateKey,
 }
 

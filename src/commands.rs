@@ -1,4 +1,4 @@
-//! Subcommands of the `tmkms` command-line application
+//! Subcommands of the `vsignd` command-line application
 
 pub mod init;
 #[cfg(feature = "openbao")]
@@ -17,27 +17,34 @@ pub use self::signer::SignerCommand;
 pub use self::{init::InitCommand, start::StartCommand, version::VersionCommand};
 
 use crate::config::{CONFIG_ENV_VAR, CONFIG_FILE_NAME, KmsConfig};
-use abscissa_core::{Command, Configurable, Runnable};
 use clap::Parser;
-use std::{env, path::PathBuf};
+use std::{env, fs, path::PathBuf, process};
+
+/// A command that can be run. Errors are reported by the command itself, which then exits
+/// the process with a non-zero status.
+pub trait Runnable {
+    /// Run the command
+    fn run(&self);
+}
 
 /// Subcommands of the KMS command-line application
-#[derive(Command, Debug, Parser, Runnable)]
+#[derive(Debug, Parser)]
+#[command(name = "vsignd", version, about)]
 pub enum KmsCommand {
     /// initialize KMS configuration
     Init(InitCommand),
 
     /// subcommands for software signer
     #[cfg(feature = "softsign")]
-    #[clap(subcommand)]
+    #[command(subcommand)]
     Softsign(SoftsignCommand),
 
     /// subcommands for the OpenBao signer plugin
     #[cfg(feature = "openbao")]
-    #[clap(subcommand)]
+    #[command(subcommand)]
     Signer(SignerCommand),
 
-    /// start the KMS application"
+    /// start the KMS application
     Start(StartCommand),
 
     /// display the version
@@ -54,22 +61,36 @@ impl KmsCommand {
     }
 }
 
-impl Configurable<KmsConfig> for KmsCommand {
-    /// Get the path to the configuration file, either from selected subcommand
-    /// or the default
-    fn config_path(&self) -> Option<PathBuf> {
-        let config = match self {
-            KmsCommand::Start(start) => start.config.as_ref(),
+impl Runnable for KmsCommand {
+    fn run(&self) {
+        match self {
+            KmsCommand::Init(cmd) => cmd.run(),
+            #[cfg(feature = "softsign")]
+            KmsCommand::Softsign(cmd) => cmd.run(),
             #[cfg(feature = "openbao")]
-            KmsCommand::Signer(SignerCommand::Adopt(adopt)) => adopt.config.as_ref(),
-            _ => return None,
-        };
-
-        let path = config
-            .cloned()
-            .or_else(|| env::var(CONFIG_ENV_VAR).ok().map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from(CONFIG_FILE_NAME));
-
-        Some(path)
+            KmsCommand::Signer(cmd) => cmd.run(),
+            KmsCommand::Start(cmd) => cmd.run(),
+            KmsCommand::Version(cmd) => cmd.run(),
+        }
     }
+}
+
+/// Load the configuration file: the one given with `-c`, else the one named by
+/// `VSIGN_CONFIG_FILE`, else `vsign.toml` in the current directory.
+///
+/// Exits the process with an error message if it can't be read or parsed.
+pub fn load_config(path: Option<&PathBuf>) -> KmsConfig {
+    let path = path
+        .cloned()
+        .or_else(|| env::var(CONFIG_ENV_VAR).ok().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(CONFIG_FILE_NAME));
+
+    let config = fs::read_to_string(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|toml| KmsConfig::parse_toml(&toml));
+
+    config.unwrap_or_else(|e| {
+        status_err!("can't load configuration `{}`: {}", path.display(), e);
+        process::exit(1);
+    })
 }

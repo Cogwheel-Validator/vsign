@@ -10,7 +10,6 @@ use crate::{
     chain::state::SignerMark,
     error::{Error, ErrorKind::*},
     keyring::SigningProvider,
-    prelude::*,
 };
 use cometbft::CometbftKey;
 use std::sync::Arc;

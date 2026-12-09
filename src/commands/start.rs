@@ -1,19 +1,18 @@
 //! Start the KMS
 
 use crate::{chain, client::Client, prelude::*};
-use abscissa_core::Command;
 use clap::Parser;
 use std::{path::PathBuf, process};
 
 /// The `start` command
-#[derive(Command, Debug, Default, Parser)]
+#[derive(Debug, Default, Parser)]
 pub struct StartCommand {
-    /// path to tmkms.toml
-    #[clap(short = 'c', long = "config")]
+    /// path to vsign.toml
+    #[arg(short = 'c', long = "config")]
     pub config: Option<PathBuf>,
 
     /// enable verbose debug logging
-    #[clap(short = 'v', long = "verbose")]
+    #[arg(short = 'v', long = "verbose")]
     pub verbose: bool,
 }
 
@@ -33,7 +32,7 @@ impl Runnable for StartCommand {
 impl StartCommand {
     /// Spawn clients from the app's configuration
     fn spawn_clients(&self) -> Vec<Client> {
-        let config = APP.config();
+        let config = crate::commands::load_config(self.config.as_ref());
 
         chain::load_config(&config).unwrap_or_else(|e| {
             status_err!("error loading configuration: {}", e);
