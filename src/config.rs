@@ -44,15 +44,51 @@ impl KmsConfig {
     fn validate(&self) -> Result<(), String> {
         for validator in &self.validator {
             // Without a peer ID anyone who can answer on that address gets to ask for signatures
-            if let net::Address::Tcp { peer_id: None, .. } = validator.addr {
+            if let net::Address::Tcp { peer_id: None, .. } = validator.addr
+                && !validator.allow_unverified_peer
+            {
                 return Err(format!(
                     "validator `{}` for {}: a `tcp://` address needs the node's peer ID, as in \
-                     `tcp://<peer id>@host:port`",
+                     `tcp://<peer id>@host:port`. Stock CometBFT changes that ID on every \
+                     start: use a `unix://` socket, or set `allow_unverified_peer = true` if \
+                     nobody else can reach that address",
                     validator.addr, validator.chain_id
                 ));
             }
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::KmsConfig;
+
+    fn config(addr: &str, extra: &str) -> Result<KmsConfig, String> {
+        KmsConfig::parse_toml(&format!(
+            r#"
+            providers = {{}}
+
+            [[validator]]
+            chain_id = "test-1"
+            addr = "{addr}"
+            {extra}
+            "#
+        ))
+    }
+
+    #[test]
+    fn tcp_validators_need_a_peer_id_or_an_explicit_opt_out() {
+        let err = config("tcp://127.0.0.1:26659", "").err().unwrap();
+        assert!(err.contains("allow_unverified_peer"), "{err}");
+
+        config("tcp://127.0.0.1:26659", "allow_unverified_peer = true").unwrap();
+        config(
+            "tcp://deadbeefdeadbeefdeadbeefdeadbeefdeadbeef@127.0.0.1:26659",
+            "",
+        )
+        .unwrap();
+        config("unix:///run/vsign/privval.sock", "").unwrap();
     }
 }

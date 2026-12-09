@@ -25,6 +25,15 @@ pub struct ValidatorConfig {
     /// Path to our Ed25519 identity key (if applicable)
     pub secret_key: Option<PathBuf>,
 
+    /// Accept a `tcp://` address without a peer ID (default: false).
+    ///
+    /// Stock CometBFT makes a new privval listener key every time the node starts, so its
+    /// peer ID can't be pinned. Without one, vsign signs for whoever answers on that address
+    /// (the double-sign checks still apply). Prefer a `unix://` socket; otherwise use this
+    /// only on a network nobody else can reach.
+    #[serde(default)]
+    pub allow_unverified_peer: bool,
+
     /// Height at which to stop signing
     pub max_height: Option<cometbft::block::Height>,
 
