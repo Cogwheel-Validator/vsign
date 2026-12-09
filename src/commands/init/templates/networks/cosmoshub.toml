@@ -4,3 +4,5 @@
 id = "cosmoshub-3"
 key_format = { type = "bech32", account_key_prefix = "cosmospub", consensus_key_prefix = "cosmosvalconspub" }
 state_file = "$KMS_HOME/state/cosmoshub-3-consensus.json"
+# max_height_jump = 1000  # refuse to sign far above the last signed height
+# sign_raw_bytes = false  # Celestia raw-bytes signing, without double-sign checks

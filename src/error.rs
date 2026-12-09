@@ -2,8 +2,8 @@
 
 mod context;
 
-use crate::chain;
 pub use self::context::{BoxError, Context, Message};
+use crate::chain;
 use std::{
     any::Any,
     fmt::{self, Display},

@@ -103,21 +103,34 @@ impl Runnable for InitCommand {
         status_ok!("Generated", "KMS configuration: {}", config_path.display());
 
         let secret_connection_key = secrets_dir.join(SECRET_CONNECTION_KEY);
-        key_utils::generate_key(&secret_connection_key).unwrap_or_else(|e| {
-            abort!(
-                "couldn't generate `{}`: {}",
-                secret_connection_key.display(),
-                e
+        if secret_connection_key.exists() {
+            status_ok!(
+                "Keeping",
+                "existing Secret Connection key: {}",
+                secret_connection_key.display()
             );
-        });
+        } else {
+            key_utils::generate_key(&secret_connection_key).unwrap_or_else(|e| {
+                abort!(
+                    "couldn't generate `{}`: {}",
+                    secret_connection_key.display(),
+                    e
+                );
+            });
+
+            status_ok!(
+                "Generated",
+                "Secret Connection key: {}",
+                secret_connection_key.display()
+            );
+        }
 
         status_ok!(
-            "Generated",
-            "Secret Connection key: {}",
-            secret_connection_key.display()
+            "Next",
+            "create each chain's state file with `vsignd state init -c {} --chain-id <id> \
+             --height <chain height + 1>` before the first start",
+            config_path.display()
         );
-
-        // TODO(tarcieri): generate consensus and account keys when using softsign
     }
 }
 

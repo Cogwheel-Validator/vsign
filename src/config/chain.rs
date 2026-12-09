@@ -27,8 +27,22 @@ pub struct ChainConfig {
     #[serde(default)]
     pub sign_extensions: bool,
 
-    /// Path to chain-specific `priv_validator_state.json` file
-    pub state_file: Option<PathBuf>,
+    /// Path to the chain's `priv_validator_state.json` file. A relative path is relative to
+    /// the directory of the configuration file.
+    pub state_file: PathBuf,
+
+    /// Refuse to sign a message more than this many heights above the last signed height.
+    ///
+    /// Keeps a bad request from moving the state far into the future, which would block
+    /// signing until an operator steps in. After a longer outage, raise the state with
+    /// `vsignd state raise-height`. Off when unset or 0.
+    #[serde(default)]
+    pub max_height_jump: Option<u64>,
+
+    /// Answer Celestia's `SignRawBytes` requests, which sign arbitrary data with the consensus
+    /// key without any double-sign check (default: false)
+    #[serde(default)]
+    pub sign_raw_bytes: bool,
 
     /// User-specified command to run to obtain the current block height for
     /// this chain. This will be executed at launch time to populate the

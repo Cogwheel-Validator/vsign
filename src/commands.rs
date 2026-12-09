@@ -6,6 +6,7 @@ pub mod signer;
 #[cfg(feature = "softsign")]
 pub mod softsign;
 pub mod start;
+pub mod state;
 pub mod version;
 
 #[cfg(feature = "softsign")]
@@ -14,11 +15,17 @@ pub use self::softsign::SoftsignCommand;
 #[cfg(feature = "openbao")]
 pub use self::signer::SignerCommand;
 
-pub use self::{init::InitCommand, start::StartCommand, version::VersionCommand};
+pub use self::{
+    init::InitCommand, start::StartCommand, state::StateCommand, version::VersionCommand,
+};
 
 use crate::config::{CONFIG_ENV_VAR, CONFIG_FILE_NAME, KmsConfig};
 use clap::Parser;
-use std::{env, fs, path::PathBuf, process};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process,
+};
 
 /// A command that can be run. Errors are reported by the command itself, which then exits
 /// the process with a non-zero status.
@@ -47,6 +54,10 @@ pub enum KmsCommand {
     /// start the KMS application
     Start(StartCommand),
 
+    /// create, raise or show the local double-sign state
+    #[command(subcommand)]
+    State(StateCommand),
+
     /// display the version
     Version(VersionCommand),
 }
@@ -70,6 +81,7 @@ impl Runnable for KmsCommand {
             #[cfg(feature = "openbao")]
             KmsCommand::Signer(cmd) => cmd.run(),
             KmsCommand::Start(cmd) => cmd.run(),
+            KmsCommand::State(cmd) => cmd.run(),
             KmsCommand::Version(cmd) => cmd.run(),
         }
     }
@@ -89,8 +101,18 @@ pub fn load_config(path: Option<&PathBuf>) -> KmsConfig {
         .map_err(|e| e.to_string())
         .and_then(|toml| KmsConfig::parse_toml(&toml));
 
-    config.unwrap_or_else(|e| {
+    let mut config = config.unwrap_or_else(|e| {
         status_err!("can't load configuration `{}`: {}", path.display(), e);
         process::exit(1);
-    })
+    });
+
+    // Relative paths are relative to the configuration file, never the working directory
+    let base = path.parent().unwrap_or(Path::new(""));
+    for chain in &mut config.chain {
+        if chain.state_file.is_relative() {
+            chain.state_file = base.join(&chain.state_file);
+        }
+    }
+
+    config
 }

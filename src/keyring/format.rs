@@ -1,8 +1,8 @@
 //! Chain-specific key configuration
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use cometbft::CometbftKey;
 use serde::{Deserialize, Serialize};
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 
 /// Protobuf [`Any`] type URL for Ed25519 public keys
 const ED25519_TYPE_URL: &str = "/cosmos.crypto.ed25519.PubKey";

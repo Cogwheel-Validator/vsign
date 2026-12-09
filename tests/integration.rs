@@ -29,6 +29,31 @@ const KMS_EXE_PATH: &str = "target/debug/vsignd";
 /// Path to the example validator signing key
 const SIGNING_ED25519_KEY_PATH: &str = "tests/support/signing_ed25519.key";
 const SIGNING_SECP256K1_KEY_PATH: &str = "tests/support/signing_secp256k1.key";
+const SECRET_CONNECTION_KEY_PATH: &str = "tests/support/secret_connection.key";
+
+/// A private copy (mode 0600) of a key in `tests/support`: vsign refuses key files that other
+/// users can read, and git does not keep file modes.
+fn private_key_copy(path: &str) -> String {
+    use std::{os::unix::fs::PermissionsExt, sync::OnceLock};
+    static DIR: OnceLock<TempDir> = OnceLock::new();
+
+    let dir = DIR.get_or_init(|| TempDir::new().unwrap());
+    let copy = dir
+        .path()
+        .join(std::path::Path::new(path).file_name().unwrap());
+    if !copy.exists() {
+        let tmp = copy.with_extension("tmp");
+        std::fs::copy(path, &tmp).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::rename(&tmp, &copy).unwrap();
+    }
+    copy.display().to_string()
+}
+
+/// Start the signing history of the test chain
+fn create_state_file(path: &std::path::Path) {
+    drop(vsign::chain::State::create(path, &"test_chain_id".parse().unwrap(), 0).unwrap());
+}
 
 enum KmsSocket {
     /// TCP socket type
@@ -130,6 +155,7 @@ impl KmsProcess {
     fn create_tcp_config(port: u16, key_type: &KeyType, state_dir: &TempDir) -> NamedTempFile {
         let mut config_file = NamedTempFile::new().unwrap();
         let state_file = state_dir.path().join("priv_validator_state.json");
+        create_state_file(&state_file);
         let pub_key = test_ed25519_signing_keypair().verifying_key();
         let peer_id = PublicKey::from(pub_key).peer_id();
 
@@ -146,7 +172,7 @@ impl KmsProcess {
             chain_id = "test_chain_id"
             max_height = "500000"
             reconnect = false
-            secret_key = "tests/support/secret_connection.key"
+            secret_key = "{}"
 
             [[providers.softsign]]
             chain_ids = ["test_chain_id"]
@@ -154,7 +180,8 @@ impl KmsProcess {
             path = "{}"
             key_type = "{}"
         "#,
-            state_file.display(), peer_id, port, signing_key_path(key_type), key_type
+            state_file.display(), peer_id, port, private_key_copy(SECRET_CONNECTION_KEY_PATH),
+            signing_key_path(key_type), key_type
         ).unwrap();
 
         config_file
@@ -169,6 +196,7 @@ impl KmsProcess {
         let mut config_file = NamedTempFile::new().unwrap();
         let key_path = signing_key_path(key_type);
         let state_file = state_dir.path().join("priv_validator_state.json");
+        create_state_file(&state_file);
         let state_file = state_file.display();
         writeln!(
             config_file,
@@ -285,11 +313,11 @@ fn test_secp256k1_keypair() -> (k256::ecdsa::SigningKey, k256::ecdsa::VerifyingK
     vsign::key_utils::load_base64_secp256k1_key(signing_key_path(&KeyType::Account)).unwrap()
 }
 
-fn signing_key_path(key_type: &KeyType) -> &'static str {
-    match key_type {
+fn signing_key_path(key_type: &KeyType) -> String {
+    private_key_copy(match key_type {
         KeyType::Account => SIGNING_SECP256K1_KEY_PATH,
         KeyType::Consensus => SIGNING_ED25519_KEY_PATH,
-    }
+    })
 }
 
 /// Extract the actual length of an amino message
@@ -328,7 +356,13 @@ fn handle_and_sign_proposal(key_type: KeyType) {
             round: 1,
             timestamp: Some(t),
             pol_round: -1,
-            block_id: None,
+            block_id: Some(proto::types::v1beta1::BlockId {
+                hash: vec![0xab; 32],
+                part_set_header: Some(proto::types::v1beta1::PartSetHeader {
+                    total: 1,
+                    hash: vec![0xcd; 32],
+                }),
+            }),
             signature: vec![],
         };
 
@@ -657,6 +691,34 @@ fn live_signer_plugin_through_vsignd() {
     .unwrap();
     let config = config_path.to_str().unwrap();
 
+    // Without a state file vsignd does not start at all
+    let missing = Command::new(KMS_EXE_PATH)
+        .args(["start", "-c", config])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("vsignd state init"), "{stderr}");
+
+    let created = Command::new(KMS_EXE_PATH)
+        .args([
+            "state",
+            "init",
+            "-c",
+            config,
+            "--chain-id",
+            &chain_id,
+            "--height",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+
     // Nothing is recorded locally yet: a plain start has to refuse
     let refused = Command::new(KMS_EXE_PATH)
         .args(["start", "-c", config])
@@ -766,6 +828,12 @@ fn live_signer_plugin_through_vsignd() {
     // A vote for another block at the same height/round/step is answered with an error
     let conflict = sign_vote(vote(0xee, 1_800_000_000));
     assert!(conflict.error.is_some(), "{conflict:?}");
+
+    // ... and the session survives it: the next vote on the same connection is signed
+    let mut next = vote(0xab, 1_800_000_010);
+    next.r#type = 0x02;
+    let precommit = sign_vote(next).vote.unwrap();
+    verify(&precommit);
 
     process.kill().unwrap();
     process.wait().unwrap();

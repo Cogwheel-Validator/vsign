@@ -111,9 +111,41 @@ impl Session {
 
         let response = match request {
             Request::SignProposal(_) | Request::SignVote(_) => {
-                self.sign_consensus_msg(request.into_consensus_msg()?)?
+                let msg = request.into_consensus_msg()?;
+                let reply_to = msg.clone();
+
+                // A failed signature is answered with an error, so the session (and the
+                // validator connection) survives it. Only a poisoned lock is fatal.
+                match self.sign_consensus_msg(msg) {
+                    Ok(response) => response,
+                    Err(e) if *e.kind() == PoisonError => return Err(e),
+                    Err(e) => {
+                        error!(
+                            "[{}@{}] can't sign {:?} at h/r/s {}: {}",
+                            &self.config.chain_id,
+                            &self.config.addr,
+                            reply_to.msg_type(),
+                            reply_to.consensus_state(),
+                            e
+                        );
+                        Response::error(reply_to, signing_error(&e))
+                    }
+                }
             }
-            Request::SignRawBytes(req) => self.sign_raw(req)?,
+            Request::SignRawBytes(req) => match self.sign_raw(req) {
+                Ok(response) => response,
+                Err(e) if *e.kind() == PoisonError => return Err(e),
+                Err(e) => {
+                    error!(
+                        "[{}@{}] can't sign raw bytes: {}",
+                        &self.config.chain_id, &self.config.addr, e
+                    );
+                    Response::SignedRawBytes(proto::privval::celestia::SignedRawBytesResponse {
+                        signature: vec![],
+                        error: Some(signing_error(&e)),
+                    })
+                }
+            },
 
             // non-signable requests:
             Request::PingRequest => Response::Ping(proto::privval::v1beta1::PingResponse {}),
@@ -133,6 +165,7 @@ impl Session {
     /// height to avoid double signing.
     fn sign_consensus_msg(&mut self, mut msg: ConsensusMsg) -> Result<Response, Error> {
         self.check_max_height(&msg)?;
+        msg.validate_block_id()?;
 
         let registry = chain::REGISTRY.get();
 
@@ -209,8 +242,6 @@ impl Session {
             &self.config.chain_id,
         );
 
-        assert_eq!(self.config.chain_id.as_str(), &req.chain_id);
-
         let registry = chain::REGISTRY.get();
 
         let chain = registry
@@ -218,6 +249,15 @@ impl Session {
             .unwrap_or_else(|| {
                 panic!("chain '{}' missing from registry!", self.config.chain_id);
             });
+
+        // These signatures have no double-sign protection at all, so they are opt-in
+        ensure!(
+            chain.sign_raw_bytes,
+            AccessError,
+            "raw-bytes signing is disabled for {} (set `sign_raw_bytes = true` in its \
+             [[chain]] section to allow it)",
+            &self.config.chain_id,
+        );
 
         let mut signable_bytes = Vec::from(PREFIX);
         req.encode_length_delimited(&mut signable_bytes)?;
@@ -334,6 +374,17 @@ impl Session {
         );
 
         Ok(())
+    }
+}
+
+/// Error answered to the validator when a signature can't be made
+fn signing_error(e: &Error) -> proto::privval::v1beta1::RemoteSignerError {
+    /// Generic error code: anything that is not a double sign
+    const SIGNING_ERROR: i32 = 1;
+
+    proto::privval::v1beta1::RemoteSignerError {
+        code: SIGNING_ERROR,
+        description: e.to_string(),
     }
 }
 

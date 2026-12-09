@@ -21,7 +21,7 @@ const PRECOMMIT_CODE: SignedMsgCode = 0x02;
 const PROPOSAL_CODE: SignedMsgCode = 0x20;
 
 /// Signable Tendermint/CometBFT consensus messages.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum ConsensusMsg {
     /// Proposals
     Proposal(Proposal),
@@ -130,6 +130,55 @@ impl ConsensusMsg {
                 block_id: v.block_id,
             },
         }
+    }
+
+    /// Refuse a block ID that is neither nil nor complete, like CometBFT's `ValidateBasic`.
+    ///
+    /// A complete block ID has a block hash and a part set header with at least one part and
+    /// a hash. Hash lengths are already checked when the message is decoded.
+    pub fn validate_block_id(&self) -> Result<(), crate::error::Error> {
+        let block_id = match self {
+            Self::Proposal(p) => p.block_id,
+            Self::Vote(v) => v.block_id,
+        };
+
+        let is_proposal = matches!(self, Self::Proposal(_));
+
+        let Some(id) = block_id else {
+            if is_proposal {
+                fail!(
+                    crate::error::ErrorKind::InvalidMessageError,
+                    "a proposal needs a block ID"
+                );
+            }
+            return Ok(());
+        };
+
+        let nil = id.hash.is_empty()
+            && id.part_set_header.total == 0
+            && id.part_set_header.hash.is_empty();
+        let complete = !id.hash.is_empty()
+            && id.part_set_header.total > 0
+            && !id.part_set_header.hash.is_empty();
+
+        if !nil && !complete {
+            fail!(
+                crate::error::ErrorKind::InvalidMessageError,
+                "block ID {} is neither nil nor complete (part set header: {} parts, hash {})",
+                id.hash,
+                id.part_set_header.total,
+                id.part_set_header.hash
+            );
+        }
+
+        if is_proposal && nil {
+            fail!(
+                crate::error::ErrorKind::InvalidMessageError,
+                "a proposal needs a block ID"
+            );
+        }
+
+        Ok(())
     }
 
     /// Take the timestamp from the canonical bytes that were actually signed.
@@ -413,6 +462,34 @@ mod tests {
                 0xa0, 0xef, 0xf4, 0xa8, 0x6, 0x32, 0xd, 0x74, 0x65, 0x73, 0x74, 0x5f, 0x63, 0x68,
                 0x61, 0x69, 0x6e, 0x5f, 0x69, 0x64
             ]
+        );
+    }
+
+    #[test]
+    fn block_ids_must_be_nil_or_complete() {
+        let vote = |hash: Vec<u8>, total: u32, parts: Vec<u8>| -> ConsensusMsg {
+            let mut vote = proto::types::v1beta1::Vote::from(example_vote());
+            vote.block_id = Some(proto::types::v1beta1::BlockId {
+                hash,
+                part_set_header: Some(proto::types::v1beta1::PartSetHeader { total, hash: parts }),
+            });
+            Vote::try_from(vote).unwrap().into()
+        };
+
+        assert!(
+            vote(vec![1; 32], 1, vec![2; 32])
+                .validate_block_id()
+                .is_ok()
+        );
+        assert!(vote(vec![], 0, vec![]).validate_block_id().is_ok());
+        assert!(vote(vec![1; 32], 0, vec![]).validate_block_id().is_err());
+        assert!(vote(vec![1; 32], 1, vec![]).validate_block_id().is_err());
+        assert!(vote(vec![], 1, vec![2; 32]).validate_block_id().is_err());
+
+        let proposal: ConsensusMsg = example_proposal().into();
+        assert!(
+            proposal.validate_block_id().is_err(),
+            "a proposal without a block"
         );
     }
 }

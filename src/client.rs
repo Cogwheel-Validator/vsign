@@ -12,13 +12,24 @@ use crate::{
     prelude::*,
     session::Session,
 };
-use std::{panic, process::exit, thread, time::Duration};
+use std::{
+    panic,
+    process::exit,
+    thread,
+    time::{Duration, Instant},
+};
 
 /// Join handle type used by our clients
 type JoinHandle = thread::JoinHandle<Result<(), Error>>;
 
-/// How long to wait after a crash before respawning (in seconds)
-pub const RESPAWN_DELAY: u64 = 1;
+/// Wait this long before the first reconnect after a session ends with an error
+pub const RESPAWN_DELAY_MIN: Duration = Duration::from_millis(100);
+
+/// Longest wait between reconnects; the delay doubles up to this after each failure
+pub const RESPAWN_DELAY_MAX: Duration = Duration::from_secs(5);
+
+/// A session that lasted this long resets the delay to the minimum
+const STABLE_SESSION: Duration = Duration::from_secs(30);
 
 /// Client connections: wraps a thread which makes a connection to a particular
 /// validator node and then receives RPCs.
@@ -65,24 +76,33 @@ impl Client {
 
 /// Main loop for all clients. Handles reconnecting in the event of an error
 fn main_loop(config: ValidatorConfig) -> Result<(), Error> {
-    while let Err(e) = run_client(config.clone()) {
+    let mut delay = RESPAWN_DELAY_MIN;
+
+    loop {
+        let started = Instant::now();
+        let Err(e) = run_client(config.clone()) else {
+            return Ok(());
+        };
+
         // `PoisonError` is unrecoverable
         if *e.kind() == ErrorKind::PoisonError {
             error!("[{}@{}] FATAL -- {}", &config.chain_id, &config.addr, e);
             return Err(e);
-        } else {
-            error!("[{}@{}] {}", &config.chain_id, &config.addr, e);
         }
 
-        if config.reconnect {
-            // TODO: configurable respawn delay
-            thread::sleep(Duration::from_secs(RESPAWN_DELAY));
-        } else {
+        error!("[{}@{}] {}", &config.chain_id, &config.addr, e);
+
+        if !config.reconnect {
             return Err(e);
         }
-    }
 
-    Ok(())
+        if started.elapsed() >= STABLE_SESSION {
+            delay = RESPAWN_DELAY_MIN;
+        }
+
+        thread::sleep(delay);
+        delay = (delay * 2).min(RESPAWN_DELAY_MAX);
+    }
 }
 
 /// Ensure chain with given ID is properly registered
@@ -92,7 +112,7 @@ pub fn register_chain(chain_id: &chain::Id) {
     debug!("registering chain: {}", chain_id);
     registry.get_chain(chain_id).unwrap_or_else(|| {
         status_err!(
-            "unregistered chain: {} (add it to tmkms.toml's [[chain]] section)",
+            "unregistered chain: {} (add it to vsign.toml's [[chain]] section)",
             chain_id
         );
         exit(1);

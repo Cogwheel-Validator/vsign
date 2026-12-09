@@ -1,14 +1,14 @@
 //! Cryptographic service providers: signing backends
 
-#[cfg(feature = "softsign")]
-pub mod softsign;
 #[cfg(feature = "openbao")]
 pub mod openbao;
-
 #[cfg(feature = "softsign")]
-use self::softsign::SoftsignConfig;
+pub mod softsign;
+
 #[cfg(feature = "openbao")]
 use self::openbao::OpenBaoConfig;
+#[cfg(feature = "softsign")]
+use self::softsign::SoftsignConfig;
 
 use serde::Deserialize;
 use std::fmt;

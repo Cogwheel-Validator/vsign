@@ -12,6 +12,7 @@ use crate::{
     config::provider::openbao::{AuthConfig, OpenBaoConfig},
     error::{Error, ErrorKind::*},
     keyring::{SigningProvider, ed25519},
+    prelude::*,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
 use cometbft::{CometbftKey, PublicKey};
@@ -21,7 +22,7 @@ use std::{
     fs,
     path::Path,
     sync::{Arc, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use ureq::{
     Agent,
@@ -70,6 +71,33 @@ struct OpenBaoClient {
     mount: String,
     auth: AuthConfig,
     token: Mutex<Zeroizing<String>>,
+    /// Overall time a request may take, re-logins and the retry included
+    timeout: Duration,
+    /// When the last AppRole login happened, to limit re-logins
+    last_login: Mutex<Option<Instant>>,
+    min_relogin_interval: Duration,
+}
+
+/// After an AppRole login, don't log in again for this long if the server keeps rejecting
+/// the token: a policy problem would otherwise create a new token for every vote.
+const MIN_RELOGIN_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Retry a failed request once only if at least this much of its deadline is left
+const MIN_RETRY_BUDGET: Duration = Duration::from_millis(50);
+
+/// A request that failed, and whether repeating it is safe and might help
+struct Failure {
+    error: BoxError,
+    retryable: bool,
+}
+
+impl<E: Into<BoxError>> From<E> for Failure {
+    fn from(error: E) -> Self {
+        Failure {
+            error: error.into(),
+            retryable: false,
+        }
+    }
 }
 
 impl OpenBaoClient {
@@ -77,11 +105,11 @@ impl OpenBaoClient {
         let addr =
             Url::parse(&config.addr).map_err(|e| format!("`addr` is not a valid URL: {e}"))?;
 
+        // Only IP literals: a name like `localhost` can resolve elsewhere
         let is_loopback = match addr.host() {
-            Some(Host::Domain(domain)) => domain == "localhost",
             Some(Host::Ipv4(ip)) => ip.is_loopback(),
             Some(Host::Ipv6(ip)) => ip.is_loopback(),
-            None => false,
+            _ => false,
         };
 
         match addr.scheme() {
@@ -117,7 +145,6 @@ impl OpenBaoClient {
 
         let agent: Agent = Agent::config_builder()
             .tls_config(tls.build())
-            .timeout_global(Some(Duration::from_millis(config.timeout_ms)))
             // Errors are handled here, so that OpenBao's error messages can be reported
             .http_status_as_error(false)
             // Never forward the token to another host
@@ -147,12 +174,17 @@ impl OpenBaoClient {
             mount,
             auth,
             token: Mutex::new(Zeroizing::new(String::new())),
+            timeout: Duration::from_millis(config.timeout_ms),
+            last_login: Mutex::new(None),
+            min_relogin_interval: MIN_RELOGIN_INTERVAL,
         };
 
-        client.check_version()?;
+        // Startup isn't time critical: allow for a slow server
+        let deadline = Instant::now() + client.timeout.max(Duration::from_secs(5));
+        client.check_version(deadline)?;
 
         // Fail at startup, rather than on the first signing request, if we can't log in
-        let token = client.obtain_token()?;
+        let token = client.obtain_token(deadline).map_err(|f| f.error)?;
         *client
             .token
             .get_mut()
@@ -162,8 +194,10 @@ impl OpenBaoClient {
     }
 
     /// Refuse servers older than [`MIN_OPENBAO_VERSION`]. `sys/seal-status` needs no token.
-    fn check_version(&self) -> Result<(), BoxError> {
-        let (status, resp) = self.send(None, None, "sys/seal-status")?;
+    fn check_version(&self, deadline: Instant) -> Result<(), BoxError> {
+        let (status, resp) = self
+            .send(None, None, "sys/seal-status", deadline)
+            .map_err(|f| f.error)?;
         let resp = check_status(status, resp)?;
         let version = resp["version"]
             .as_str()
@@ -184,7 +218,7 @@ impl OpenBaoClient {
     }
 
     /// Get a fresh token from the configured auth method
-    fn obtain_token(&self) -> Result<Zeroizing<String>, BoxError> {
+    fn obtain_token(&self, deadline: Instant) -> Result<Zeroizing<String>, Failure> {
         match &self.auth {
             AuthConfig::Token { token_file } => {
                 let token = read_secret_file(token_file, "token_file")?;
@@ -203,8 +237,13 @@ impl OpenBaoClient {
                 let secret_id = read_secret_file(secret_id_file, "secret_id_file")?;
                 let body = json!({ "role_id": role_id, "secret_id": secret_id.as_str() });
 
+                *self
+                    .last_login
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+
                 let (status, resp) =
-                    self.send(None, Some(&body), &format!("auth/{mount}/login"))?;
+                    self.send(None, Some(&body), &format!("auth/{mount}/login"), deadline)?;
                 let resp = check_status(status, resp)?;
 
                 let token = resp["auth"]["client_token"]
@@ -219,31 +258,63 @@ impl OpenBaoClient {
     /// Replace `stale` (which OpenBao rejected) with a new token.
     ///
     /// If another thread already did so, its token is used instead of logging in again.
-    fn refresh_token(&self, stale: &str) -> Result<Zeroizing<String>, BoxError> {
+    fn refresh_token(&self, stale: &str, deadline: Instant) -> Result<Zeroizing<String>, Failure> {
         let mut current = self.token.lock().unwrap_or_else(PoisonError::into_inner);
 
-        if current.as_str() == stale {
-            *current = self.obtain_token()?;
+        if current.as_str() != stale {
+            return Ok(current.clone());
         }
 
+        if matches!(self.auth, AuthConfig::Approle { .. }) {
+            let last = *self
+                .last_login
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+
+            if let Some(elapsed) = last.map(|last| last.elapsed())
+                && elapsed < self.min_relogin_interval
+            {
+                return Err(format!(
+                    "the token from the last AppRole login {} ms ago was rejected; not logging \
+                     in again for {} s. Check the role's policies",
+                    elapsed.as_millis(),
+                    self.min_relogin_interval.as_secs()
+                )
+                .into());
+            }
+        }
+
+        *current = self.obtain_token(deadline)?;
         Ok(current.clone())
     }
 
     /// Send a request to `path` (relative to `/v1/`): a `POST` with `body`, or a `GET` without.
     /// Returns the HTTP status and the parsed JSON response body.
+    ///
+    /// The request gets whatever is left until `deadline`. Connection problems and HTTP 5xx
+    /// are marked retryable.
     fn send(
         &self,
         token: Option<&str>,
         body: Option<&Value>,
         path: &str,
-    ) -> Result<(u16, Value), BoxError> {
+        deadline: Instant,
+    ) -> Result<(u16, Value), Failure> {
         let url = format!("{}/v1/{path}", self.base_url);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("no time left for a request to `{url}`").into());
+        }
         let ns = self.namespace.as_deref();
 
         macro_rules! headers {
             ($req:expr) => {{
                 // OpenBao kept the `X-Vault-*` header names of the API it forked
-                let mut req = $req.header("X-Vault-Request", "true");
+                let mut req = $req
+                    .config()
+                    .timeout_global(Some(remaining))
+                    .build()
+                    .header("X-Vault-Request", "true");
                 if let Some(token) = token {
                     req = req.header("X-Vault-Token", token);
                 }
@@ -258,9 +329,19 @@ impl OpenBaoClient {
             Some(body) => headers!(self.agent.post(&url)).send_json(body),
             None => headers!(self.agent.get(&url)).call(),
         }
-        .map_err(|e| format!("request to `{url}` failed: {e}"))?;
+        .map_err(|e| Failure {
+            retryable: matches!(e, ureq::Error::Io(_) | ureq::Error::ConnectionFailed),
+            error: format!("request to `{url}` failed: {e}").into(),
+        })?;
 
         let status = resp.status().as_u16();
+        if status >= 500 {
+            let errors = check_status(status, resp.body_mut().read_json().unwrap_or_default());
+            return Err(Failure {
+                error: errors.err().unwrap_or_else(|| "HTTP 5xx".into()),
+                retryable: true,
+            });
+        }
         let text = resp
             .body_mut()
             .read_to_string()
@@ -278,27 +359,58 @@ impl OpenBaoClient {
         Ok((status, json))
     }
 
-    /// Send an authenticated request, logging in again if OpenBao rejects the token
+    /// Send an authenticated request, logging in again if OpenBao rejects the token.
+    ///
+    /// Everything, a re-login and one retry of a connection failure or server error
+    /// included, happens within the configured `timeout_ms`. Retrying is safe for every
+    /// request vsign makes: for the same bytes the signer plugin returns what it already
+    /// signed.
     fn request(&self, path: &str, body: Option<&Value>) -> Result<Value, BoxError> {
+        let deadline = Instant::now() + self.timeout;
+        let mut retried = false;
+
+        loop {
+            match self.request_once(path, body, deadline) {
+                Ok(resp) => return Ok(resp),
+                Err(failure)
+                    if failure.retryable
+                        && !retried
+                        && deadline.saturating_duration_since(Instant::now())
+                            >= MIN_RETRY_BUDGET =>
+                {
+                    warn!("retrying once: {}", failure.error);
+                    retried = true;
+                }
+                Err(failure) => return Err(failure.error),
+            }
+        }
+    }
+
+    fn request_once(
+        &self,
+        path: &str,
+        body: Option<&Value>,
+        deadline: Instant,
+    ) -> Result<Value, Failure> {
         let mut token = self
             .token
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
 
-        let (mut status, mut resp) = self.send(Some(&token), body, path)?;
+        let (mut status, mut resp) = self.send(Some(&token), body, path, deadline)?;
 
         // OpenBao answers `403` for expired, revoked and otherwise invalid tokens
         if status == 403 {
-            let fresh = self.refresh_token(&token)?;
+            let fresh = self.refresh_token(&token, deadline)?;
 
             if *fresh != *token {
                 token = fresh;
-                (status, resp) = self.send(Some(&token), body, path)?;
+                (status, resp) = self.send(Some(&token), body, path, deadline)?;
             }
         }
 
-        check_status(status, resp)
+        Ok(check_status(status, resp)?)
     }
 }
 
@@ -393,8 +505,8 @@ mod tests {
     use super::*;
     use crate::config::provider::openbao::SigningKeyConfig;
     use base64::Engine as _;
-    use signature::Signer as _;
     use cometbft::public_key::Ed25519;
+    use signature::Signer as _;
     use std::{
         io::{Read, Write},
         net::TcpListener,
@@ -630,7 +742,8 @@ mod tests {
 
     /// A registry with one chain, whose state file holds `local` as its signer mark
     fn plugin_registry(dir: &tempfile::TempDir, local: Option<SignerMark>) -> Registry {
-        let mut state = State::load_state(dir.path().join("state.json")).unwrap();
+        let mut state =
+            State::create(dir.path().join("state.json"), &CHAIN.parse().unwrap(), 1).unwrap();
         if let Some(local) = local {
             state.set_signer_mark(local).unwrap();
         }
@@ -640,6 +753,7 @@ mod tests {
             .register_chain(Chain {
                 id: CHAIN.parse().unwrap(),
                 sign_extensions: false,
+                sign_raw_bytes: false,
                 keyring: KeyRing::new(Format::Hex),
                 state: Mutex::new(state),
             })
@@ -695,6 +809,7 @@ mod tests {
         SigningKeyConfig {
             chain_id: chain_id.parse().unwrap(),
             key_name: "val".to_owned(),
+            expected_public_key: None,
         }
     }
 
@@ -759,6 +874,67 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.to_string().contains("vsign signer adopt"), "{err}");
+    }
+
+    #[test]
+    fn plugin_key_must_match_the_expected_public_key() {
+        let key = test_key();
+        let mock = mock_plugin(&key, vec![]);
+        let dir = tempfile::tempdir().unwrap();
+        let registry = plugin_registry(&dir, Some(mark("gen-1", 5)));
+        let (auth, _) = token_auth(&dir, "s.abc");
+        let client = Arc::new(OpenBaoClient::new(&config(&mock.addr, auth)).unwrap());
+
+        let mut key_config = plugin_key_config(CHAIN);
+        key_config.expected_public_key = Some(BASE64.encode([1u8; 32]));
+        let err = PluginSigningKey::new(client.clone(), &key_config, &registry)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("expected_public_key"), "{err}");
+
+        key_config.expected_public_key = Some(BASE64.encode(key.verifying_key().as_bytes()));
+        PluginSigningKey::new(client, &key_config, &registry).unwrap();
+    }
+
+    #[test]
+    fn whole_request_stays_within_the_timeout_and_retries_once() {
+        let key = test_key();
+        let plugin = mock_plugin(&key, vec![(6, false)]);
+        let attempts = Arc::new(Mutex::new(0));
+        let mock = MockBao::start({
+            let (plugin_addr, attempts) = (plugin.addr.clone(), attempts.clone());
+            move |req| match req.path.as_str() {
+                "/v1/signer/sign/val" => {
+                    let mut attempts = attempts.lock().unwrap();
+                    *attempts += 1;
+                    if *attempts == 1 {
+                        (500, json!({ "errors": ["storage busy"] }))
+                    } else {
+                        forward(&plugin_addr, req)
+                    }
+                }
+                _ => forward(&plugin_addr, req),
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let registry = plugin_registry(&dir, Some(mark("gen-1", 5)));
+        let signing_key = load_plugin_key(&mock, &dir, &registry).unwrap();
+
+        // A 500 is retried once, and the retry succeeds
+        signing_key.sign_consensus(b"vote", None).unwrap();
+        assert_eq!(*attempts.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn plain_http_only_to_loopback_addresses() {
+        let dir = tempfile::tempdir().unwrap();
+        let (auth, _) = token_auth(&dir, "s.abc");
+
+        let err = OpenBaoClient::new(&config("http://localhost:8200", auth))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("https"), "{err}");
     }
 
     #[test]
@@ -918,8 +1094,11 @@ mod tests {
             .register_chain(Chain {
                 id: chain_id.clone(),
                 sign_extensions: true,
+                sign_raw_bytes: false,
                 keyring: KeyRing::new(Format::Hex),
-                state: Mutex::new(State::load_state(dir.path().join("state.json")).unwrap()),
+                state: Mutex::new(
+                    State::create(dir.path().join("state.json"), &chain_id, 1).unwrap(),
+                ),
             })
             .unwrap();
 
@@ -933,6 +1112,7 @@ mod tests {
         let key_config = SigningKeyConfig {
             chain_id: chain_id.clone(),
             key_name: env("VSIGN_SIGNER_KEY"),
+            expected_public_key: None,
         };
 
         // A fresh state file has no mark: a normal start must refuse, `adopt` must not
@@ -1095,8 +1275,8 @@ mod tests {
                         json!({ "auth": { "client_token": format!("token-{}", *logins) } }),
                     )
                 }
-                // The first token expires after loading the key
-                "/v1/signer/sign/val" if req.token.as_deref() != Some("token-2") => denied(),
+                // Only the third token may sign: the first two "expire" after loading the key
+                "/v1/signer/sign/val" if req.token.as_deref() != Some("token-3") => denied(),
                 _ => forward(&plugin_addr, req),
             }
         });
@@ -1110,12 +1290,22 @@ mod tests {
             secret_id_file,
             mount: "approle".to_owned(),
         };
-        let client = Arc::new(OpenBaoClient::new(&config(&mock.addr, auth)).unwrap());
+        let client = OpenBaoClient::new(&config(&mock.addr, auth.clone())).unwrap();
 
+        // Right after a login, a rejected token does not lead to another one
         let (signing_key, _) =
-            PluginSigningKey::new(client, &plugin_key_config(CHAIN), &registry).unwrap();
+            PluginSigningKey::new(Arc::new(client), &plugin_key_config(CHAIN), &registry).unwrap();
+        let err = signing_key.sign_consensus(b"vote", None).err().unwrap();
+        assert!(err.to_string().contains("not logging in again"), "{err}");
+        assert_eq!(*logins.lock().unwrap(), 1);
+
+        // Later it does
+        let mut client = OpenBaoClient::new(&config(&mock.addr, auth)).unwrap();
+        client.min_relogin_interval = Duration::ZERO;
+        let (signing_key, _) =
+            PluginSigningKey::new(Arc::new(client), &plugin_key_config(CHAIN), &registry).unwrap();
         signing_key.sign_consensus(b"vote", None).unwrap();
-        assert_eq!(*logins.lock().unwrap(), 2);
+        assert_eq!(*logins.lock().unwrap(), 3);
     }
 
     #[test]

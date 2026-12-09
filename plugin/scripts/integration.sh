@@ -326,7 +326,7 @@ $(tail -30 "$work/rust.log")"
     || fail "vsignd end-to-end test failed:
 $(tail -40 "$work/rust.log")"
   entry="$(cli read -format=json signer/history/rust-test-2 | jq -c '.data.entries')"
-  jq -e 'length == 1 and .[0].height == 5 and .[0].step == "prevote" and .[0].key == "rust2"' <<<"$entry" > /dev/null \
+  jq -e 'length == 2 and .[0].step == "precommit" and .[1].height == 5 and .[1].step == "prevote" and .[1].key == "rust2"' <<<"$entry" > /dev/null \
     || fail "plugin history after the vsignd test: $entry"
 fi
 

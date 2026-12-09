@@ -154,6 +154,18 @@ impl PluginSigningKey {
             .try_into()
             .map_err(|_| "public key is not 32 bytes long")?;
 
+        if let Some(expected) = &config.expected_public_key
+            && expected.trim() != BASE64.encode(public_key)
+        {
+            return Err(format!(
+                "the plugin holds public key {} under this name, but `expected_public_key` \
+                 is {}",
+                BASE64.encode(public_key),
+                expected.trim()
+            )
+            .into());
+        }
+
         let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&public_key)
             .map_err(|e| format!("invalid ed25519 public key: {e}"))?;
 

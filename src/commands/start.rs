@@ -25,6 +25,11 @@ impl Runnable for StartCommand {
             env!("CARGO_PKG_VERSION")
         );
 
+        crate::harden::harden_process().unwrap_or_else(|e| {
+            status_err!("{}", e);
+            process::exit(1);
+        });
+
         run_app(self.spawn_clients());
     }
 }

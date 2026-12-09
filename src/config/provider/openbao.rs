@@ -87,6 +87,11 @@ pub struct SigningKeyConfig {
 
     /// Name of the key in the signer plugin
     pub key_name: String,
+
+    /// The validator's public key (base64, as in `priv_validator_key.json`). If set, vsign
+    /// refuses to start when the plugin holds a different key under `key_name`.
+    #[serde(default)]
+    pub expected_public_key: Option<String>,
 }
 
 fn default_mount() -> String {

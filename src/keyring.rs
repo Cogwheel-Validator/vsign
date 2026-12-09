@@ -100,6 +100,17 @@ impl KeyRing {
             CometbftKey::ConsensusKey(_) => "consensus",
         };
 
+        // Which key signs a vote must never be ambiguous
+        if let Some(other) = self.ed25519_keys.values().next() {
+            fail!(
+                InvalidKey,
+                "[keyring:{}] a chain takes one consensus key, but one from {} is already \
+                 configured",
+                provider,
+                other.provider(),
+            );
+        }
+
         info!(
             "[keyring:{}] added {} Ed25519 key: {}",
             provider, key_type, public_key_serialized

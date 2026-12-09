@@ -49,10 +49,12 @@ impl Runnable for AdoptCommand {
 
         // Loading the configuration takes the state file locks (so this fails while vsign
         // is running) and reads the plugin's state for every signer plugin key.
-        chain::load_config(&crate::commands::load_config(self.config.as_ref())).unwrap_or_else(|e| {
-            status_err!("{}", e);
-            process::exit(1);
-        });
+        chain::load_config(&crate::commands::load_config(self.config.as_ref())).unwrap_or_else(
+            |e| {
+                status_err!("{}", e);
+                process::exit(1);
+            },
+        );
 
         status_ok!(
             "Adopted",

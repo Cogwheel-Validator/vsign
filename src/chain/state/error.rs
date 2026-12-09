@@ -27,6 +27,10 @@ pub enum StateErrorKind {
     #[error("double sign detected")]
     DoubleSign,
 
+    /// Height too far above the last signed height
+    #[error("height jump refused")]
+    HeightJump,
+
     /// Error syncing state to disk
     #[error("error syncing state to disk")]
     SyncError,

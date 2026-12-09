@@ -9,10 +9,11 @@ pub mod hook;
 pub use self::error::{StateError, StateErrorKind};
 
 use crate::{
+    chain,
     error::{Error, ErrorKind::*},
     prelude::*,
 };
-use cometbft::consensus;
+use cometbft::{block, consensus};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
@@ -35,12 +36,16 @@ pub struct SignerMark {
     pub seq: u64,
 }
 
-/// Layout of the state file: the consensus state's own fields, plus the signer mark if there
-/// is one. Without a mark the file is the same as it always was.
+/// Layout of the state file: the consensus state's own fields (the same as CometBFT's
+/// `priv_validator_state.json`), the chain it belongs to, and the signer mark if there is one.
 #[derive(Deserialize, Serialize)]
 struct StateFile {
     #[serde(flatten)]
     consensus_state: consensus::State,
+
+    /// Missing in files written by CometBFT or older versions; added on the next write
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chain_id: Option<String>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     signer: Option<SignerMark>,
@@ -49,7 +54,10 @@ struct StateFile {
 /// State tracking for double signing prevention
 pub struct State {
     consensus_state: consensus::State,
+    chain_id: chain::Id,
     signer_mark: Option<SignerMark>,
+    /// Refuse to sign more than this many heights above the last signed height
+    max_height_jump: Option<u64>,
     state_file_path: PathBuf,
     /// Exclusive lock on `<state_file>.lock`, held for as long as this `State` lives so only
     /// one vsign process can use the state file. The kernel releases it when the process exits.
@@ -95,37 +103,143 @@ impl State {
         }
     }
 
-    /// Load the state from the given path
-    pub fn load_state<P>(path: P) -> Result<Self, Error>
-    where
-        P: AsRef<Path>,
-    {
+    /// Open an existing state file for the given chain.
+    ///
+    /// A missing file is an error: starting from an empty state would forget what was signed
+    /// before. Use [`State::create`] (`vsignd state init`) to start a new signing history.
+    pub fn open(path: impl AsRef<Path>, chain_id: &chain::Id) -> Result<Self, Error> {
+        let path = path.as_ref();
+
         // Lock before reading, so a second process fails before it looks at the state
-        let lock = Self::acquire_lock(path.as_ref())?;
+        let lock = Self::acquire_lock(path)?;
 
-        match fs::read_to_string(path.as_ref()) {
-            Ok(state_json) => {
-                let file: StateFile = serde_json::from_str(&state_json).map_err(|e| {
-                    format_err!(
-                        ParseError,
-                        "error parsing {}: {}",
-                        path.as_ref().display(),
-                        e
-                    )
-                })?;
+        let state_json = match fs::read_to_string(path) {
+            Ok(state_json) => state_json,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fail!(
+                IoError,
+                "state file {} does not exist. vsign never starts from an empty signing \
+                 history on its own: if this chain really has none here, create the file with \
+                 `vsignd state init -c <config> --chain-id {} --height <chain height + 1>`",
+                path.display(),
+                chain_id
+            ),
+            Err(e) => fail!(IoError, "error reading {}: {}", path.display(), e),
+        };
 
-                Ok(Self {
-                    consensus_state: file.consensus_state,
-                    signer_mark: file.signer,
-                    state_file_path: path.as_ref().to_owned(),
-                    _lock: lock,
-                })
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                Self::write_initial_state(path.as_ref(), lock)
-            }
-            Err(e) => Err(Error::from(e)),
+        let file: StateFile = serde_json::from_str(&state_json)
+            .map_err(|e| format_err!(ParseError, "error parsing {}: {}", path.display(), e))?;
+
+        match &file.chain_id {
+            Some(id) if id != chain_id.as_str() => fail!(
+                ConfigError,
+                "state file {} belongs to chain `{}`, not `{}`",
+                path.display(),
+                id,
+                chain_id
+            ),
+            Some(_) => (),
+            None => warn!(
+                "state file {} does not record its chain; assuming `{}` and recording it",
+                path.display(),
+                chain_id
+            ),
         }
+
+        let state = Self {
+            consensus_state: file.consensus_state,
+            chain_id: chain_id.clone(),
+            signer_mark: file.signer,
+            max_height_jump: None,
+            state_file_path: path.to_owned(),
+            _lock: lock,
+        };
+
+        if file.chain_id.is_none() {
+            state.sync_to_disk()?;
+        }
+
+        Ok(state)
+    }
+
+    /// Create a new state file whose first signable height is `height`.
+    ///
+    /// Fails if the file already exists. Pick a `height` above anything this key could have
+    /// signed: the chain's latest height + 1 is the safe choice.
+    pub fn create(
+        path: impl AsRef<Path>,
+        chain_id: &chain::Id,
+        height: u64,
+    ) -> Result<Self, Error> {
+        let path = path.as_ref();
+        let lock = Self::acquire_lock(path)?;
+
+        if fs::symlink_metadata(path).is_ok() {
+            fail!(
+                IoError,
+                "state file {} already exists: refusing to replace a signing history",
+                path.display()
+            );
+        }
+
+        let height = block::Height::try_from(height)
+            .map_err(|e| format_err!(ConfigError, "invalid height {}: {}", height, e))?;
+
+        let state = Self {
+            consensus_state: consensus::State {
+                height,
+                ..Default::default()
+            },
+            chain_id: chain_id.clone(),
+            signer_mark: None,
+            max_height_jump: None,
+            state_file_path: path.to_owned(),
+            _lock: lock,
+        };
+
+        state.sync_to_disk()?;
+        warn!(
+            "created a new signing history for {} at height {} in {}",
+            chain_id,
+            height,
+            path.display()
+        );
+
+        Ok(state)
+    }
+
+    /// Refuse to sign a message more than `jump` heights above the last signed one
+    pub fn set_max_height_jump(&mut self, jump: Option<u64>) {
+        self.max_height_jump = jump.filter(|&jump| jump > 0);
+    }
+
+    /// Raise the last signed height to `height`, to continue after an outage longer than the
+    /// height jump limit. The state can only move forward: lower heights are refused.
+    pub fn raise_height(&mut self, height: u64) -> Result<(), Error> {
+        let current = self.consensus_state.height.value();
+
+        if height <= current {
+            fail!(
+                ConfigError,
+                "the state is already at height {}: it can only be raised",
+                current
+            );
+        }
+
+        self.consensus_state = consensus::State {
+            height: block::Height::try_from(height)
+                .map_err(|e| format_err!(ConfigError, "invalid height {}: {}", height, e))?,
+            ..Default::default()
+        };
+
+        self.sync_to_disk().map_err(|e| {
+            format_err!(
+                IoError,
+                "error writing state to {}: {}",
+                self.state_file_path.display(),
+                e
+            )
+            .into()
+        })
     }
 
     /// Borrow the current consensus state
@@ -163,6 +277,20 @@ impl State {
         &mut self,
         new_state: consensus::State,
     ) -> Result<(), StateError> {
+        if let Some(jump) = self.max_height_jump {
+            let last = self.consensus_state.height.value();
+            if new_state.height.value() > last.saturating_add(jump) {
+                fail!(
+                    StateErrorKind::HeightJump,
+                    "height {} is more than {} above the last signed height {}. If the chain \
+                     really is there, raise the state with `vsignd state raise-height`",
+                    new_state.height,
+                    jump,
+                    last
+                );
+            }
+        }
+
         // TODO(tarcieri): rewrite this using `PartialOrd` impl on `consensus::State`
         if new_state.height < self.consensus_state.height {
             fail!(
@@ -258,25 +386,6 @@ impl State {
         Ok(())
     }
 
-    /// Write the initial state to the given path on disk
-    fn write_initial_state(path: &Path, lock: File) -> Result<Self, Error> {
-        let consensus_state = consensus::State {
-            height: 0u32.into(),
-            ..Default::default()
-        };
-
-        let initial_state = Self {
-            consensus_state,
-            signer_mark: None,
-            state_file_path: path.to_owned(),
-            _lock: lock,
-        };
-
-        initial_state.sync_to_disk()?;
-
-        Ok(initial_state)
-    }
-
     /// Sync the current state to disk
     fn sync_to_disk(&self) -> io::Result<()> {
         debug!(
@@ -287,16 +396,23 @@ impl State {
 
         let json = serde_json::to_string(&StateFile {
             consensus_state: self.consensus_state.clone(),
+            chain_id: Some(self.chain_id.to_string()),
             signer: self.signer_mark.clone(),
         })?;
 
-        let state_file_dir = self.state_file_path.parent().unwrap_or_else(|| {
-            panic!("state file cannot be root directory");
-        });
+        let state_file_dir = match self.state_file_path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => Path::new("."),
+        };
 
+        // This is the record that a signature may be released, so it has to be on disk
+        // before the signature exists: write a new file, flush it, rename it over the old one,
+        // then flush the directory so the rename itself survives a crash.
         let mut state_file = NamedTempFile::new_in(state_file_dir)?;
         state_file.write_all(json.as_bytes())?;
+        state_file.as_file().sync_all()?;
         state_file.persist(&self.state_file_path)?;
+        File::open(state_file_dir)?.sync_all()?;
 
         debug!(
             "successfully wrote new consensus state to {}",
@@ -311,6 +427,12 @@ impl State {
 mod tests {
     use super::*;
     use cometbft::block;
+
+    const CHAIN: &str = "test-chain";
+
+    fn chain() -> chain::Id {
+        CHAIN.parse().unwrap()
+    }
 
     const EXAMPLE_BLOCK_ID: &str =
         "26C0A41F3243C6BCD7AD2DFF8A8D83A71D29D307B5326C227F734A1A512FE47D";
@@ -329,7 +451,9 @@ mod tests {
 
         let state = State {
             consensus_state,
+            chain_id: CHAIN.parse().unwrap(),
             signer_mark: None,
+            max_height_jump: None,
             state_file_path,
             _lock: lock,
         };
@@ -436,13 +560,15 @@ mod tests {
         )
         .unwrap();
 
-        let mut state = State::load_state(&path).unwrap();
+        let mut state = State::open(&path, &chain()).unwrap();
         assert_eq!(state.consensus_state().height.value(), 7);
         assert_eq!(state.signer_mark(), None);
 
-        // Without a mark, an update writes the same layout as before
+        // The chain is recorded; without a mark there is no `signer` field
         state.update_consensus_state(state!(8, 0, 0, None)).unwrap();
-        assert!(!fs::read_to_string(&path).unwrap().contains("signer"));
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(!written.contains("signer"), "{written}");
+        assert!(written.contains(r#""chain_id":"test-chain""#), "{written}");
 
         let mark = SignerMark {
             generation: "abc".to_owned(),
@@ -451,7 +577,7 @@ mod tests {
         state.set_signer_mark(mark.clone()).unwrap();
         drop(state);
 
-        let state = State::load_state(&path).unwrap();
+        let state = State::open(&path, &chain()).unwrap();
         assert_eq!(state.consensus_state().height.value(), 8);
         assert_eq!(state.signer_mark(), Some(&mark));
     }
@@ -469,8 +595,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("priv_validator_state.json");
 
-        let _first = State::load_state(&path).unwrap();
-        let err = State::load_state(&path)
+        let _first = State::create(&path, &chain(), 1).unwrap();
+        let err = State::open(&path, &chain())
             .err()
             .expect("second load_state succeeded while the lock was held");
 
@@ -485,8 +611,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("priv_validator_state.json");
 
-        drop(State::load_state(&path).unwrap());
-        State::load_state(&path).unwrap();
+        drop(State::create(&path, &chain(), 1).unwrap());
+        State::open(&path, &chain()).unwrap();
     }
 
     #[test]
@@ -494,10 +620,70 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("priv_validator_state.json");
 
-        let mut first = State::load_state(&path).unwrap();
+        let mut first = State::create(&path, &chain(), 1).unwrap();
         // replaces the state file by rename, giving it a new inode
         first.update_consensus_state(state!(1, 0, 0, None)).unwrap();
 
-        assert!(State::load_state(&path).is_err());
+        assert!(State::open(&path, &chain()).is_err());
+    }
+
+    #[test]
+    fn missing_state_file_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("priv_validator_state.json");
+
+        let err = State::open(&path, &chain()).err().unwrap();
+        assert!(err.to_string().contains("vsignd state init"), "{err}");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn create_refuses_to_replace_a_state_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("priv_validator_state.json");
+
+        drop(State::create(&path, &chain(), 100).unwrap());
+        let err = State::create(&path, &chain(), 1).err().unwrap();
+        assert!(err.to_string().contains("already exists"), "{err}");
+
+        let state = State::open(&path, &chain()).unwrap();
+        assert_eq!(state.consensus_state().height.value(), 100);
+    }
+
+    #[test]
+    fn state_file_of_another_chain_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("priv_validator_state.json");
+
+        drop(State::create(&path, &"other-chain".parse().unwrap(), 1).unwrap());
+        let err = State::open(&path, &chain()).err().unwrap();
+        assert!(err.to_string().contains("other-chain"), "{err}");
+    }
+
+    #[test]
+    fn height_jumps_are_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("priv_validator_state.json");
+        let mut state = State::create(&path, &chain(), 100).unwrap();
+        state.set_max_height_jump(Some(10));
+
+        let before = fs::read_to_string(&path).unwrap();
+        let err = state
+            .update_consensus_state(state!(111, 0, 0, None))
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), StateErrorKind::HeightJump);
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+
+        state
+            .update_consensus_state(state!(110, 0, 0, None))
+            .unwrap();
+
+        // After a long outage an operator raises the state; it never goes down
+        assert!(state.raise_height(50).is_err());
+        state.raise_height(5000).unwrap();
+        state
+            .update_consensus_state(state!(5001, 0, 0, None))
+            .unwrap();
     }
 }

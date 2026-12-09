@@ -2,5 +2,5 @@
 chain_id = "$CHAIN_ID"
 addr = "tcp://deadbeefdeadbeefdeadbeefdeadbeefdeadbeef@example1.example.com:26658"
 secret_key = "$KMS_HOME/secrets/kms-identity.key"
-protocol_version = "v0.34"
 reconnect = true
+# max_height = 1000000  # stop signing above this height
