@@ -132,6 +132,35 @@ impl ConsensusMsg {
         }
     }
 
+    /// Take the timestamp from the canonical bytes that were actually signed.
+    ///
+    /// Used when a signer answers a repeated request with the message it signed the first time.
+    /// Fails unless this message then encodes to exactly those bytes, so a signature can never
+    /// be attached to a message it doesn't belong to.
+    pub fn use_signed_bytes(&mut self, signed: &[u8], chain_id: chain::Id) -> Result<(), Error> {
+        let mismatch = || Error::parse("signed bytes don't match the requested message".to_owned());
+
+        match self {
+            Self::Proposal(proposal) => {
+                let canonical =
+                    proto::types::v1beta1::CanonicalProposal::decode_length_delimited(signed)
+                        .map_err(|e| Error::parse(e.to_string()))?;
+                proposal.timestamp = canonical.timestamp.map(TryInto::try_into).transpose()?;
+            }
+            Self::Vote(vote) => {
+                let canonical =
+                    proto::types::v1beta1::CanonicalVote::decode_length_delimited(signed)
+                        .map_err(|e| Error::parse(e.to_string()))?;
+                vote.timestamp = canonical.timestamp.map(TryInto::try_into).transpose()?;
+            }
+        }
+
+        match self.canonical_bytes(chain_id) {
+            Ok(bytes) if bytes == signed => Ok(()),
+            _ => Err(mismatch()),
+        }
+    }
+
     /// Add a consensus signature to this message.
     pub fn add_consensus_signature(&mut self, signature: impl Into<cometbft::Signature>) {
         match self {
@@ -322,6 +351,34 @@ mod tests {
         }
         .try_into()
         .unwrap()
+    }
+
+    #[test]
+    fn use_signed_bytes_takes_the_timestamp_and_nothing_else() {
+        let later = |mut vote: Vote| {
+            vote.timestamp = Some(Time::parse_from_rfc3339("2023-10-04T10:00:03.000Z").unwrap());
+            vote
+        };
+
+        // The signer signed this vote earlier, with the earlier timestamp
+        let signed = ConsensusMsg::from(example_vote())
+            .canonical_bytes(example_chain_id())
+            .unwrap();
+
+        let mut msg = ConsensusMsg::from(later(example_vote()));
+        assert_ne!(msg.canonical_bytes(example_chain_id()).unwrap(), signed);
+        msg.use_signed_bytes(&signed, example_chain_id()).unwrap();
+        assert_eq!(msg.canonical_bytes(example_chain_id()).unwrap(), signed);
+
+        // Bytes for another round are never taken over
+        let mut other = later(example_vote());
+        other.round = 3u16.into();
+        let mut msg = ConsensusMsg::from(other);
+        assert!(msg.use_signed_bytes(&signed, example_chain_id()).is_err());
+
+        // Nor is a vote taken for a proposal
+        let mut msg = ConsensusMsg::from(example_proposal());
+        assert!(msg.use_signed_bytes(&signed, example_chain_id()).is_err());
     }
 
     #[test]

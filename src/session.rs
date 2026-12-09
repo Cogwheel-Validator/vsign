@@ -139,7 +139,7 @@ impl Session {
         let chain = registry
             .get_chain(&self.config.chain_id)
             .unwrap_or_else(|| {
-                panic!("chain '{}' missing from registry!", &self.config.chain_id);
+                panic!("chain '{}' missing from registry!", self.config.chain_id);
             });
 
         if let Some(remote_err) = self.update_consensus_state(chain, &msg)? {
@@ -152,25 +152,42 @@ impl Session {
         let chain_id = self.config.chain_id.clone();
         let canonical_msg = msg.canonical_bytes(chain_id.clone())?;
 
+        // The extension is signed if the message is a precommit for a non-empty block ID.
+        let extension_msg = if chain.sign_extensions {
+            msg.extension_bytes(chain_id.clone())?
+        } else {
+            None
+        };
+
         let started_at = Instant::now();
-        let consensus_sig = chain.keyring.sign(public_key, &canonical_msg)?;
-        msg.add_consensus_signature(consensus_sig);
+        let signed =
+            chain
+                .keyring
+                .sign_consensus(public_key, &canonical_msg, extension_msg.as_deref())?;
+
+        if let Some(mark) = signed.signer_mark {
+            chain.state.lock().unwrap().set_signer_mark(mark)?;
+        }
+
+        if let Some(signed_bytes) = &signed.signed_bytes {
+            // The signer had already signed this message with another timestamp: the
+            // signature is for that one, so that is what goes back to the validator.
+            msg.use_signed_bytes(signed_bytes, chain_id)?;
+            info!(
+                "[{}@{}] signer returned its earlier signature for this message",
+                &self.config.chain_id, &self.config.addr,
+            );
+        }
+
+        msg.add_consensus_signature(signed.signature);
         self.log_signing_request(&msg, started_at).unwrap();
 
-        // Add extension signature if the message is a precommit for a non-empty block ID.
-        if chain.sign_extensions {
-            if let Some(extension_msg) = msg.extension_bytes(chain_id)? {
-                let started_at = Instant::now();
-                let extension_sig = chain.keyring.sign(public_key, &extension_msg)?;
-                msg.add_extension_signature(extension_sig)?;
-
-                info!(
-                    "[{}@{}] signed vote extension ({} ms)",
-                    &self.config.chain_id,
-                    &self.config.addr,
-                    started_at.elapsed().as_millis(),
-                );
-            }
+        if let Some(extension_sig) = signed.extension_signature {
+            msg.add_extension_signature(extension_sig)?;
+            info!(
+                "[{}@{}] signed vote extension",
+                &self.config.chain_id, &self.config.addr,
+            );
         }
 
         Ok(msg.into())
@@ -199,7 +216,7 @@ impl Session {
         let chain = registry
             .get_chain(&self.config.chain_id)
             .unwrap_or_else(|| {
-                panic!("chain '{}' missing from registry!", &self.config.chain_id);
+                panic!("chain '{}' missing from registry!", self.config.chain_id);
             });
 
         let mut signable_bytes = Vec::from(PREFIX);
@@ -281,7 +298,7 @@ impl Session {
         let chain = registry
             .get_chain(&self.config.chain_id)
             .unwrap_or_else(|| {
-                panic!("chain '{}' missing from registry!", &self.config.chain_id);
+                panic!("chain '{}' missing from registry!", self.config.chain_id);
             });
 
         let pub_key = match chain.keyring.default_pubkey()? {

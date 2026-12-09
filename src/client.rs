@@ -39,7 +39,7 @@ impl Client {
     pub fn spawn(config: ValidatorConfig) -> Self {
         register_chain(&config.chain_id);
 
-        let name = format!("{}@{}", &config.chain_id, &config.addr);
+        let name = format!("{}@{}", config.chain_id, config.addr);
 
         let handle = thread::Builder::new()
             .name(name.clone())

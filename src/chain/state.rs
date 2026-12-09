@@ -13,6 +13,7 @@ use crate::{
     prelude::*,
 };
 use cometbft::consensus;
+use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions, TryLockError},
@@ -21,9 +22,34 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+/// The last state of the Vault/OpenBao signer plugin this vsign has seen for a chain.
+///
+/// The plugin is the authority on what was signed. This is the local high-water mark that lets
+/// vsign notice when the plugin's state was re-created (`generation`) or went backwards (`seq`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SignerMark {
+    /// Changes whenever an admin re-creates the plugin's state or moves its floor
+    pub generation: String,
+
+    /// Number of messages the plugin has accepted for signing
+    pub seq: u64,
+}
+
+/// Layout of the state file: the consensus state's own fields, plus the signer mark if there
+/// is one. Without a mark the file is the same as it always was.
+#[derive(Deserialize, Serialize)]
+struct StateFile {
+    #[serde(flatten)]
+    consensus_state: consensus::State,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signer: Option<SignerMark>,
+}
+
 /// State tracking for double signing prevention
 pub struct State {
     consensus_state: consensus::State,
+    signer_mark: Option<SignerMark>,
     state_file_path: PathBuf,
     /// Exclusive lock on `<state_file>.lock`, held for as long as this `State` lives so only
     /// one vsign process can use the state file. The kernel releases it when the process exits.
@@ -79,7 +105,7 @@ impl State {
 
         match fs::read_to_string(path.as_ref()) {
             Ok(state_json) => {
-                let consensus_state = serde_json::from_str(&state_json).map_err(|e| {
+                let file: StateFile = serde_json::from_str(&state_json).map_err(|e| {
                     format_err!(
                         ParseError,
                         "error parsing {}: {}",
@@ -89,7 +115,8 @@ impl State {
                 })?;
 
                 Ok(Self {
-                    consensus_state,
+                    consensus_state: file.consensus_state,
+                    signer_mark: file.signer,
                     state_file_path: path.as_ref().to_owned(),
                     _lock: lock,
                 })
@@ -104,6 +131,29 @@ impl State {
     /// Borrow the current consensus state
     pub fn consensus_state(&self) -> &consensus::State {
         &self.consensus_state
+    }
+
+    /// The last signer plugin state recorded for this chain, if any
+    pub fn signer_mark(&self) -> Option<&SignerMark> {
+        self.signer_mark.as_ref()
+    }
+
+    /// Record the signer plugin state and write it to disk
+    pub fn set_signer_mark(&mut self, mark: SignerMark) -> Result<(), Error> {
+        if self.signer_mark.as_ref() == Some(&mark) {
+            return Ok(());
+        }
+
+        self.signer_mark = Some(mark);
+        self.sync_to_disk().map_err(|e| {
+            format_err!(
+                IoError,
+                "error writing state to {}: {}",
+                self.state_file_path.display(),
+                e
+            )
+            .into()
+        })
     }
 
     /// Check and update the chain's height, round, and step
@@ -217,6 +267,7 @@ impl State {
 
         let initial_state = Self {
             consensus_state,
+            signer_mark: None,
             state_file_path: path.to_owned(),
             _lock: lock,
         };
@@ -234,7 +285,10 @@ impl State {
             &self.consensus_state
         );
 
-        let json = serde_json::to_string(&self.consensus_state)?;
+        let json = serde_json::to_string(&StateFile {
+            consensus_state: self.consensus_state.clone(),
+            signer: self.signer_mark.clone(),
+        })?;
 
         let state_file_dir = self.state_file_path.parent().unwrap_or_else(|| {
             panic!("state file cannot be root directory");
@@ -275,6 +329,7 @@ mod tests {
 
         let state = State {
             consensus_state,
+            signer_mark: None,
             state_file_path,
             _lock: lock,
         };
@@ -368,6 +423,38 @@ mod tests {
         state!(1, 1, 2, None),
         state!(1, 1, 2, block_id!(EXAMPLE_BLOCK_ID))
     );
+
+    #[test]
+    fn signer_mark_round_trips_and_old_files_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("priv_validator_state.json");
+
+        // A state file written before signer marks existed
+        fs::write(
+            &path,
+            r#"{"height":"7","round":"1","step":2,"block_id":{"hash":"","parts":{"total":0,"hash":""}}}"#,
+        )
+        .unwrap();
+
+        let mut state = State::load_state(&path).unwrap();
+        assert_eq!(state.consensus_state().height.value(), 7);
+        assert_eq!(state.signer_mark(), None);
+
+        // Without a mark, an update writes the same layout as before
+        state.update_consensus_state(state!(8, 0, 0, None)).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("signer"));
+
+        let mark = SignerMark {
+            generation: "abc".to_owned(),
+            seq: 42,
+        };
+        state.set_signer_mark(mark.clone()).unwrap();
+        drop(state);
+
+        let state = State::load_state(&path).unwrap();
+        assert_eq!(state.consensus_state().height.value(), 8);
+        assert_eq!(state.signer_mark(), Some(&mark));
+    }
 
     #[test]
     fn lock_file_is_next_to_state_file() {

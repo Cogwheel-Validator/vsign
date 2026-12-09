@@ -1,12 +1,14 @@
-//! HashiCorp Vault / OpenBao transit signing provider
+//! HashiCorp Vault / OpenBao signing provider
 //!
-//! Signs consensus messages with an `ed25519` key held in the Vault transit secrets
-//! engine. The private key never leaves Vault: tmkms only holds a credential which is
-//! allowed to call `transit/sign/<key>`.
+//! Signs consensus messages with an `ed25519` key held in Vault: in the transit secrets
+//! engine, or in the vsign signer plugin (see [`signer`]). The private key never leaves
+//! Vault: vsign only holds a credential which is allowed to ask for signatures.
+
+pub mod signer;
 
 use crate::{
     chain,
-    config::provider::vault::{AuthConfig, SigningKeyConfig, VaultConfig},
+    config::provider::vault::{AuthConfig, Engine, SigningKeyConfig, VaultConfig},
     error::{Error, ErrorKind::*},
     keyring::{SigningProvider, ed25519},
     prelude::*,
@@ -52,6 +54,21 @@ fn add_key(
     config: &SigningKeyConfig,
     client: Arc<VaultClient>,
 ) -> Result<(), Error> {
+    if client.engine == Engine::Signer {
+        let (signing_key, public_key) = signer::PluginSigningKey::new(client, config, registry)
+            .map_err(|e| {
+                format_err!(VaultError, "signer plugin key `{}`: {}", config.key_name, e)
+            })?;
+
+        let signer = ed25519::Signer::new_consensus_only(
+            SigningProvider::Vault,
+            CometbftKey::ConsensusKey(PublicKey::from(public_key)),
+            Arc::new(signing_key),
+        );
+
+        return registry.add_consensus_key(&config.chain_ids[0], signer);
+    }
+
     let (signing_key, public_key) = VaultSigningKey::new(client, config).map_err(|e| {
         format_err!(
             VaultError,
@@ -79,7 +96,9 @@ struct VaultClient {
     agent: Agent,
     base_url: String,
     namespace: Option<String>,
+    engine: Engine,
     transit_mount: String,
+    signer_mount: String,
     auth: AuthConfig,
     token: Mutex<Zeroizing<String>>,
 }
@@ -138,6 +157,7 @@ impl VaultClient {
             .into();
 
         let transit_mount = validate_path(&config.transit_mount, "transit_mount", true)?;
+        let signer_mount = validate_path(&config.signer_mount, "signer_mount", true)?;
 
         let auth = match &config.auth {
             AuthConfig::Approle {
@@ -156,7 +176,9 @@ impl VaultClient {
             agent,
             base_url: addr.as_str().trim_end_matches('/').to_owned(),
             namespace: config.namespace.clone(),
+            engine: config.engine,
             transit_mount,
+            signer_mount,
             auth,
             token: Mutex::new(Zeroizing::new(String::new())),
         };
@@ -622,7 +644,9 @@ mod tests {
             addr: addr.to_owned(),
             namespace: None,
             ca_cert: None,
+            engine: Engine::Transit,
             transit_mount: "transit".to_owned(),
+            signer_mount: "signer".to_owned(),
             timeout_ms: 5000,
             auth,
             signing_keys: vec![],
@@ -897,5 +921,449 @@ mod tests {
         }
 
         assert!(validate_path("a/b", "k", false).is_err());
+    }
+
+    // --- signer plugin ---
+
+    use super::signer::{AdoptMode, PluginSigningKey, reconcile, set_adopt_mode};
+    use crate::{
+        chain::{Chain, Registry, State, state::SignerMark},
+        keyring::{Format, KeyRing, ed25519::ConsensusSigner},
+    };
+
+    const CHAIN: &str = "test-chain-1";
+
+    fn mark(generation: &str, seq: u64) -> SignerMark {
+        SignerMark {
+            generation: generation.to_owned(),
+            seq,
+        }
+    }
+
+    /// A registry with one chain, whose state file holds `local` as its signer mark
+    fn plugin_registry(dir: &tempfile::TempDir, local: Option<SignerMark>) -> Registry {
+        let mut state = State::load_state(dir.path().join("state.json")).unwrap();
+        if let Some(local) = local {
+            state.set_signer_mark(local).unwrap();
+        }
+
+        let mut registry = Registry::default();
+        registry
+            .register_chain(Chain {
+                id: CHAIN.parse().unwrap(),
+                sign_extensions: false,
+                keyring: KeyRing::new(Format::Hex),
+                state: Mutex::new(state),
+            })
+            .unwrap();
+        registry
+    }
+
+    /// A stand-in for the plugin: signs whatever it gets and answers with the next
+    /// `(seq, reused)` from `answers`.
+    fn mock_plugin(key: &ed25519_dalek::SigningKey, answers: Vec<(u64, bool)>) -> MockVault {
+        let key = key.clone();
+        let answers = Mutex::new(answers.into_iter());
+
+        MockVault::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/signer/keys/val") => (
+                200,
+                json!({ "data": {
+                    "type": "ed25519",
+                    "chain_id": CHAIN,
+                    "public_key": BASE64.encode(key.verifying_key().as_bytes()),
+                }}),
+            ),
+            ("GET", "/v1/signer/state/test-chain-1") => (
+                200,
+                json!({ "data": {
+                    "generation": "gen-1", "seq": 5, "height": 10, "round": 0,
+                    "step": "precommit", "paused": false,
+                }}),
+            ),
+            ("POST", "/v1/signer/sign/val") => {
+                let msg = BASE64
+                    .decode(req.body["sign_bytes"].as_str().unwrap())
+                    .unwrap();
+                let (seq, reused) = answers.lock().unwrap().next().unwrap();
+                let mut data = json!({
+                    "generation": "gen-1",
+                    "seq": seq,
+                    "reused": reused,
+                    "sign_bytes": BASE64.encode(&msg),
+                    "signature": BASE64.encode(key.sign(&msg).to_bytes()),
+                });
+                if let Some(ext) = req.body["extension_sign_bytes"].as_str() {
+                    let ext = BASE64.decode(ext).unwrap();
+                    data["extension_signature"] = BASE64.encode(key.sign(&ext).to_bytes()).into();
+                }
+                (200, json!({ "data": data }))
+            }
+            _ => (404, json!({ "errors": [] })),
+        })
+    }
+
+    fn plugin_key_config(chain_ids: &[&str]) -> SigningKeyConfig {
+        SigningKeyConfig {
+            chain_ids: chain_ids.iter().map(|id| id.parse().unwrap()).collect(),
+            key_name: "val".to_owned(),
+            key_version: None,
+        }
+    }
+
+    fn load_plugin_key(
+        mock: &MockVault,
+        dir: &tempfile::TempDir,
+        registry: &Registry,
+    ) -> Result<PluginSigningKey, BoxError> {
+        let (auth, _) = token_auth(dir, "s.abc");
+        let mut config = config(&mock.addr, auth);
+        config.engine = Engine::Signer;
+        let client = Arc::new(VaultClient::new(&config)?);
+        PluginSigningKey::new(client, &plugin_key_config(&[CHAIN]), registry).map(|(key, _)| key)
+    }
+
+    #[test]
+    fn plugin_startup_rules() {
+        let ok = |local: Option<SignerMark>, plugin: SignerMark, mode| {
+            reconcile(local.as_ref(), &plugin, mode)
+        };
+
+        // A matching mark starts; a plugin that is ahead starts with a warning
+        assert_eq!(
+            ok(Some(mark("a", 5)), mark("a", 5), AdoptMode::Off),
+            Ok(None)
+        );
+        let warning = ok(Some(mark("a", 5)), mark("a", 8), AdoptMode::Off).unwrap();
+        assert!(warning.unwrap().contains("ahead by 3"));
+
+        // No mark, another generation, or a plugin that went backwards: no start
+        let err = ok(None, mark("a", 5), AdoptMode::Off).unwrap_err();
+        assert!(err.contains("vsign signer adopt"), "{err}");
+        let err = ok(Some(mark("a", 5)), mark("b", 9), AdoptMode::Off).unwrap_err();
+        assert!(err.contains("--accept-new-generation"), "{err}");
+        let err = ok(Some(mark("a", 5)), mark("a", 4), AdoptMode::Off).unwrap_err();
+        assert!(err.contains("went backwards"), "{err}");
+
+        // `adopt` covers the first start; a new generation needs the extra flag
+        assert_eq!(ok(None, mark("a", 5), AdoptMode::Adopt), Ok(None));
+        assert!(ok(Some(mark("a", 5)), mark("b", 0), AdoptMode::Adopt).is_err());
+        assert_eq!(
+            ok(
+                Some(mark("a", 5)),
+                mark("b", 0),
+                AdoptMode::AdoptNewGeneration
+            ),
+            Ok(None)
+        );
+
+        // Nothing adopts a rollback within one generation
+        for mode in [AdoptMode::Adopt, AdoptMode::AdoptNewGeneration] {
+            assert!(ok(Some(mark("a", 5)), mark("a", 4), mode).is_err());
+        }
+    }
+
+    #[test]
+    fn plugin_key_does_not_load_without_a_matching_local_mark() {
+        let key = test_key();
+        let mock = mock_plugin(&key, vec![]);
+        let dir = tempfile::tempdir().unwrap();
+
+        let err = load_plugin_key(&mock, &dir, &plugin_registry(&dir, None))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("vsign signer adopt"), "{err}");
+    }
+
+    #[test]
+    fn plugin_key_must_be_configured_for_its_own_chain() {
+        let key = test_key();
+        let mock = mock_plugin(&key, vec![]);
+        let dir = tempfile::tempdir().unwrap();
+        let registry = plugin_registry(&dir, Some(mark("gen-1", 5)));
+
+        let (auth, _) = token_auth(&dir, "s.abc");
+        let mut config = config(&mock.addr, auth);
+        config.engine = Engine::Signer;
+        let client = Arc::new(VaultClient::new(&config).unwrap());
+
+        for chain_ids in [&["other-chain"][..], &[CHAIN, "other-chain"][..]] {
+            let err =
+                PluginSigningKey::new(client.clone(), &plugin_key_config(chain_ids), &registry)
+                    .err()
+                    .unwrap();
+            assert!(err.to_string().contains("signs for chain"), "{err}");
+        }
+    }
+
+    #[test]
+    fn plugin_halts_when_the_plugin_state_goes_backwards() {
+        let key = test_key();
+        // new signature, a repeat of it, then one after someone else signed twice
+        let mock = mock_plugin(&key, vec![(4, false), (4, true), (7, false)]);
+        let dir = tempfile::tempdir().unwrap();
+        // Local mark is behind the plugin (seq 3 vs 5): starts, and takes the plugin's
+        let registry = plugin_registry(&dir, Some(mark("gen-1", 3)));
+        let signing_key = load_plugin_key(&mock, &dir, &registry).unwrap();
+
+        let chain = registry.get_chain(&CHAIN.parse().unwrap()).unwrap();
+        assert_eq!(
+            chain.state.lock().unwrap().signer_mark(),
+            Some(&mark("gen-1", 5))
+        );
+
+        // The mock's first answer says seq 4, which is behind what startup saw: halt
+        let err = signing_key.sign_consensus(b"vote", None).err().unwrap();
+        assert!(err.to_string().contains("went backwards"), "{err}");
+
+        // Once halted nothing is sent any more
+        let sent = mock.requests().len();
+        let err = signing_key.sign_consensus(b"vote", None).err().unwrap();
+        assert!(err.to_string().contains("halted"), "{err}");
+        assert_eq!(mock.requests().len(), sent);
+    }
+
+    #[test]
+    fn plugin_signature_carries_extension_and_new_mark() {
+        let key = test_key();
+        let mock = mock_plugin(&key, vec![(6, false), (6, true), (9, false)]);
+        let dir = tempfile::tempdir().unwrap();
+        let registry = plugin_registry(&dir, Some(mark("gen-1", 5)));
+        let signing_key = load_plugin_key(&mock, &dir, &registry).unwrap();
+
+        let signed = signing_key
+            .sign_consensus(b"vote", Some(b"extension"))
+            .unwrap();
+        assert_eq!(signed.signature.to_bytes(), key.sign(b"vote").to_bytes());
+        assert_eq!(
+            signed.extension_signature.unwrap().to_bytes(),
+            key.sign(b"extension").to_bytes()
+        );
+        assert_eq!(signed.signed_bytes, None);
+        assert_eq!(signed.signer_mark, Some(mark("gen-1", 6)));
+
+        let request = mock.requests().pop().unwrap();
+        assert_eq!(request.body["generation"], "gen-1");
+        assert_eq!(request.body["sign_bytes"], BASE64.encode(b"vote"));
+        assert_eq!(
+            request.body["extension_sign_bytes"],
+            BASE64.encode(b"extension")
+        );
+
+        // A repeat keeps the seq; a jump by someone else is reported but still signed
+        assert_eq!(
+            signing_key
+                .sign_consensus(b"vote", None)
+                .unwrap()
+                .signer_mark,
+            Some(mark("gen-1", 6))
+        );
+        assert_eq!(
+            signing_key
+                .sign_consensus(b"next", None)
+                .unwrap()
+                .signer_mark,
+            Some(mark("gen-1", 9))
+        );
+
+        // The key can't be used to sign anything but consensus messages
+        let signer = ed25519::Signer::new_consensus_only(
+            SigningProvider::Vault,
+            CometbftKey::ConsensusKey(PublicKey::from(
+                Ed25519::try_from(key.verifying_key().as_bytes().as_slice()).unwrap(),
+            )),
+            Arc::new(signing_key),
+        );
+        assert!(signer.sign(b"raw bytes").is_err());
+    }
+
+    #[test]
+    fn plugin_returns_what_it_signed_before() {
+        let key = test_key();
+        let earlier = b"vote with the earlier timestamp".to_vec();
+        let mock = MockVault::start({
+            let (key, earlier) = (key.clone(), earlier.clone());
+            move |req| match req.path.as_str() {
+                "/v1/signer/keys/val" => (
+                    200,
+                    json!({ "data": { "type": "ed25519", "chain_id": CHAIN,
+                        "public_key": BASE64.encode(key.verifying_key().as_bytes()) }}),
+                ),
+                "/v1/signer/state/test-chain-1" => {
+                    (200, json!({ "data": { "generation": "gen-1", "seq": 5 }}))
+                }
+                _ => (
+                    200,
+                    json!({ "data": { "generation": "gen-1", "seq": 5, "reused": true,
+                        "sign_bytes": BASE64.encode(&earlier),
+                        "signature": BASE64.encode(key.sign(&earlier).to_bytes()) }}),
+                ),
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let registry = plugin_registry(&dir, Some(mark("gen-1", 5)));
+        let signing_key = load_plugin_key(&mock, &dir, &registry).unwrap();
+
+        let signed = signing_key
+            .sign_consensus(b"vote with a later timestamp", None)
+            .unwrap();
+        assert_eq!(signed.signed_bytes, Some(earlier.clone()));
+        assert_eq!(signed.signature.to_bytes(), key.sign(&earlier).to_bytes());
+    }
+
+    /// Run against a real server with the signer plugin mounted at `signer/`, a key for chain
+    /// `VSIGN_SIGNER_CHAIN` and an initialised state whose floor is at most 10:
+    ///
+    /// ```text
+    /// VSIGN_SIGNER_ADDR=http://127.0.0.1:8200 VSIGN_SIGNER_TOKEN_FILE=/path/to/token \
+    /// VSIGN_SIGNER_KEY=val VSIGN_SIGNER_CHAIN=test-chain-1 \
+    /// cargo test --features vault --lib -- --ignored live_signer_plugin --nocapture
+    /// ```
+    ///
+    /// `plugin/scripts/integration.sh` does this when run with `VSIGN_RUST_CLIENT=1`.
+    #[test]
+    #[ignore]
+    fn live_signer_plugin_roundtrip() {
+        use crate::{privval::ConsensusMsg, proto::types::v1beta1 as pb};
+
+        let env = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+        let chain_id: chain::Id = env("VSIGN_SIGNER_CHAIN").parse().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = Registry::default();
+        registry
+            .register_chain(Chain {
+                id: chain_id.clone(),
+                sign_extensions: true,
+                keyring: KeyRing::new(Format::Hex),
+                state: Mutex::new(State::load_state(dir.path().join("state.json")).unwrap()),
+            })
+            .unwrap();
+
+        let mut config = config(
+            &env("VSIGN_SIGNER_ADDR"),
+            AuthConfig::Token {
+                token_file: env("VSIGN_SIGNER_TOKEN_FILE").into(),
+            },
+        );
+        config.engine = Engine::Signer;
+        let client = Arc::new(VaultClient::new(&config).unwrap());
+        let key_config = SigningKeyConfig {
+            chain_ids: vec![chain_id.clone()],
+            key_name: env("VSIGN_SIGNER_KEY"),
+            key_version: None,
+        };
+
+        // A fresh state file has no mark: a normal start must refuse, `adopt` must not
+        let err = PluginSigningKey::new(client.clone(), &key_config, &registry)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("vsign signer adopt"), "{err}");
+        set_adopt_mode(AdoptMode::Adopt);
+        let (signing_key, _) = PluginSigningKey::new(client, &key_config, &registry).unwrap();
+        set_adopt_mode(AdoptMode::Off);
+
+        let vote = |vote_type: i32, height: i64, hash: u8, seconds: i64| -> ConsensusMsg {
+            let vote: cometbft::Vote = pb::Vote {
+                r#type: vote_type,
+                height,
+                round: 1,
+                timestamp: Some(crate::proto::google::protobuf::Timestamp { seconds, nanos: 7 }),
+                block_id: Some(pb::BlockId {
+                    hash: vec![hash; 32],
+                    part_set_header: Some(pb::PartSetHeader {
+                        total: 3,
+                        hash: vec![0xcd; 32],
+                    }),
+                }),
+                validator_address: vec![1; 20],
+                validator_index: 0,
+                signature: vec![],
+            }
+            .try_into()
+            .unwrap();
+            vote.into()
+        };
+        let bytes = |msg: &ConsensusMsg| msg.canonical_bytes(chain_id.clone()).unwrap();
+
+        // A proposal, a prevote and a precommit (with its vote extension) at height 10
+        let proposal: cometbft::Proposal = pb::Proposal {
+            r#type: 0x20,
+            height: 10,
+            round: 1,
+            pol_round: -1,
+            timestamp: Some(crate::proto::google::protobuf::Timestamp {
+                seconds: 1_800_000_000,
+                nanos: 0,
+            }),
+            block_id: Some(pb::BlockId {
+                hash: vec![0xab; 32],
+                part_set_header: Some(pb::PartSetHeader {
+                    total: 3,
+                    hash: vec![0xcd; 32],
+                }),
+            }),
+            signature: vec![],
+        }
+        .try_into()
+        .unwrap();
+        let first_seq = signing_key
+            .sign_consensus(&bytes(&proposal.into()), None)
+            .unwrap()
+            .signer_mark
+            .unwrap()
+            .seq;
+
+        let prevote = vote(1, 10, 0xab, 1_800_000_000);
+        let signed = signing_key.sign_consensus(&bytes(&prevote), None).unwrap();
+        assert_eq!(signed.signed_bytes, None);
+        assert_eq!(signed.signer_mark.unwrap().seq, first_seq + 1);
+
+        // The same prevote with a later timestamp: the earlier signature and its bytes
+        let mut again = vote(1, 10, 0xab, 1_800_000_005);
+        let resigned = signing_key.sign_consensus(&bytes(&again), None).unwrap();
+        assert_eq!(resigned.signature, signed.signature);
+        assert_eq!(resigned.signer_mark.unwrap().seq, first_seq + 1);
+        again
+            .use_signed_bytes(&resigned.signed_bytes.unwrap(), chain_id.clone())
+            .unwrap();
+        assert_eq!(bytes(&again), bytes(&prevote));
+
+        // A prevote for another block at the same height and round
+        let err = signing_key
+            .sign_consensus(&bytes(&vote(1, 10, 0xee, 1_800_000_000)), None)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("double sign refused"), "{err}");
+
+        let precommit = vote(2, 10, 0xab, 1_800_000_001);
+        let extension = precommit
+            .extension_bytes(chain_id.clone())
+            .unwrap()
+            .unwrap();
+        let signed = signing_key
+            .sign_consensus(&bytes(&precommit), Some(&extension))
+            .unwrap();
+        assert!(signed.extension_signature.is_some());
+        assert_eq!(signed.signer_mark.unwrap().seq, first_seq + 2);
+
+        // Going back is refused, and the refusals did not halt the signer
+        let err = signing_key
+            .sign_consensus(&bytes(&prevote), None)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("regression"), "{err}");
+        let signed = signing_key
+            .sign_consensus(&bytes(&vote(1, 11, 0xab, 1_800_000_010)), None)
+            .unwrap();
+        assert_eq!(signed.signer_mark.unwrap().seq, first_seq + 3);
+
+        // What the session would have written to the state file by now
+        let chain = registry.get_chain(&chain_id).unwrap();
+        println!(
+            "local mark at start: {:?}",
+            chain.state.lock().unwrap().signer_mark()
+        );
     }
 }

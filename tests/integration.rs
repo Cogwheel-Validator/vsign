@@ -32,12 +32,13 @@ const SIGNING_SECP256K1_KEY_PATH: &str = "tests/support/signing_secp256k1.key";
 
 enum KmsSocket {
     /// TCP socket type
-    TCP(TcpStream),
+    Tcp(TcpStream),
 
     /// UNIX socket type
-    UNIX(UnixStream),
+    Unix(UnixStream),
 }
 
+#[allow(clippy::large_enum_variant)] // one per test, size is irrelevant
 enum KmsConnection {
     /// Secret connection type
     Tcp(SecretConnection<TcpStream>),
@@ -95,7 +96,7 @@ impl KmsProcess {
         let (socket, _) = listener.accept().unwrap();
         Self {
             process,
-            socket: KmsSocket::TCP(socket),
+            socket: KmsSocket::Tcp(socket),
             _state_dir: state_dir,
         }
     }
@@ -120,7 +121,7 @@ impl KmsProcess {
         let (socket, _) = listener.accept().unwrap();
         Self {
             process,
-            socket: KmsSocket::UNIX(socket),
+            socket: KmsSocket::Unix(socket),
             _state_dir: state_dir,
         }
     }
@@ -153,7 +154,7 @@ impl KmsProcess {
             path = "{}"
             key_type = "{}"
         "#,
-            state_file.display(), &peer_id.to_string(), port, signing_key_path(key_type), key_type
+            state_file.display(), peer_id, port, signing_key_path(key_type), key_type
         ).unwrap();
 
         config_file
@@ -197,7 +198,7 @@ impl KmsProcess {
     /// Get a connection from the socket
     pub fn create_connection(&self) -> KmsConnection {
         match self.socket {
-            KmsSocket::TCP(ref sock) => {
+            KmsSocket::Tcp(ref sock) => {
                 // we use the same key for both sides:
                 let identity_key = IdentitySecret::from(test_ed25519_identity_keypair());
 
@@ -207,7 +208,7 @@ impl KmsProcess {
                 KmsConnection::Tcp(SecretConnection::new(socket_cp, &identity_key).unwrap())
             }
 
-            KmsSocket::UNIX(ref sock) => {
+            KmsSocket::Unix(ref sock) => {
                 let socket_cp = sock.try_clone().unwrap();
 
                 KmsConnection::Unix(UnixConnection::new(socket_cp))
@@ -263,8 +264,8 @@ impl ReadMsg<proto::privval::Message> for ProtocolTester {
 
 impl WriteMsg<proto::privval::Message> for ProtocolTester {
     fn write_msg(&mut self, msg: &proto::privval::Message) -> p2p::Result<()> {
-        self.tcp_connection.write_msg(&msg)?;
-        self.unix_connection.write_msg(&msg)?;
+        self.tcp_connection.write_msg(msg)?;
+        self.unix_connection.write_msg(msg)?;
         Ok(())
     }
 }
@@ -612,4 +613,161 @@ fn send_request(request: proto::privval::message::Sum, pt: &mut ProtocolTester) 
 /// Read the response as a Protobuf message
 fn read_response(pt: &mut ProtocolTester) -> proto::privval::message::Sum {
     pt.read_msg().unwrap().sum.expect("no sum field in message")
+}
+
+/// The whole path against a real server: `vsignd` binary, `signer adopt`, a validator connection
+/// and the signer plugin. Needs the plugin mounted at `signer/`, a key `VSIGN_SIGNER_KEY` for
+/// chain `VSIGN_SIGNER_CHAIN` and a freshly initialised state with a floor of at most 5.
+///
+/// `plugin/scripts/integration.sh` runs this when called with `VSIGN_RUST_CLIENT=1`.
+#[test]
+#[ignore]
+fn live_signer_plugin_through_vsignd() {
+    let env = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+    let (addr, token_file) = (env("VSIGN_SIGNER_ADDR"), env("VSIGN_SIGNER_TOKEN_FILE"));
+    let (key_name, chain_id) = (env("VSIGN_SIGNER_KEY"), env("VSIGN_SIGNER_CHAIN"));
+
+    let dir = TempDir::new().unwrap();
+    let socket_path = dir.path().join("validator.sock");
+    let state_file = dir.path().join("priv_validator_state.json");
+    let config_path = dir.path().join("vsign.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            r#"
+            [[chain]]
+            id = "{chain_id}"
+            key_format = {{ type = "bech32", account_key_prefix = "cosmospub", consensus_key_prefix = "cosmosvalconspub" }}
+            state_file = "{}"
+
+            [[validator]]
+            addr = "unix://{}"
+            chain_id = "{chain_id}"
+
+            [[providers.vault]]
+            addr = "{addr}"
+            engine = "signer"
+            timeout_ms = 5000
+            auth = {{ method = "token", token_file = "{token_file}" }}
+            signing_keys = [{{ chain_ids = ["{chain_id}"], key_name = "{key_name}" }}]
+        "#,
+            state_file.display(),
+            socket_path.display(),
+        ),
+    )
+    .unwrap();
+    let config = config_path.to_str().unwrap();
+
+    // Nothing is recorded locally yet: a plain start has to refuse
+    let refused = Command::new(KMS_EXE_PATH)
+        .args(["start", "-c", config])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("vsign signer adopt"), "{stderr}");
+
+    let adopted = Command::new(KMS_EXE_PATH)
+        .args(["signer", "adopt", "-c", config])
+        .output()
+        .unwrap();
+    assert!(
+        adopted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&adopted.stderr)
+    );
+    assert!(
+        std::fs::read_to_string(&state_file)
+            .unwrap()
+            .contains(r#""signer""#)
+    );
+
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    let mut process = Command::new(KMS_EXE_PATH)
+        .args(["start", "-c", config])
+        .spawn()
+        .unwrap();
+    let (socket, _) = listener.accept().unwrap();
+    let mut conn = UnixConnection::new(socket);
+
+    let mut call = |request: proto::privval::message::Sum| -> proto::privval::message::Sum {
+        conn.write_msg(&proto::privval::Message { sum: Some(request) })
+            .unwrap();
+        ReadMsg::<proto::privval::Message>::read_msg(&mut conn)
+            .unwrap()
+            .sum
+            .unwrap()
+    };
+
+    let public_key = match call(proto::privval::message::Sum::PubKeyRequest(
+        proto::privval::v1beta1::PubKeyRequest {
+            chain_id: chain_id.clone(),
+        },
+    )) {
+        proto::privval::message::Sum::PubKeyResponse(resp) => match resp.pub_key.unwrap().sum {
+            Some(proto::crypto::v1::public_key::Sum::Ed25519(bytes)) => {
+                ed25519_dalek::VerifyingKey::try_from(bytes.as_slice()).unwrap()
+            }
+            other => panic!("unexpected public key: {other:?}"),
+        },
+        other => panic!("unexpected response: {other:?}"),
+    };
+
+    let vote = |hash: u8, seconds: i64| proto::types::v1beta1::Vote {
+        r#type: 0x01,
+        height: 5,
+        round: 0,
+        timestamp: Some(proto::google::protobuf::Timestamp { seconds, nanos: 0 }),
+        block_id: Some(proto::types::v1beta1::BlockId {
+            hash: vec![hash; 32],
+            part_set_header: Some(proto::types::v1beta1::PartSetHeader {
+                total: 1,
+                hash: vec![0xcd; 32],
+            }),
+        }),
+        validator_address: vec![1; 20],
+        validator_index: 0,
+        signature: vec![],
+    };
+    let mut sign_vote = |vote: proto::types::v1beta1::Vote| match call(
+        proto::privval::message::Sum::SignVoteRequest(proto::privval::v1beta1::SignVoteRequest {
+            vote: Some(vote),
+            chain_id: chain_id.clone(),
+        }),
+    ) {
+        proto::privval::message::Sum::SignedVoteResponse(resp) => resp,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    let verify = |vote: &proto::types::v1beta1::Vote| {
+        let mut unsigned = vote.clone();
+        unsigned.signature = vec![];
+        let bytes = ConsensusMsg::try_from(unsigned)
+            .unwrap()
+            .canonical_bytes(chain_id.parse().unwrap())
+            .unwrap();
+        let signature = ed25519::Signature::try_from(vote.signature.as_slice()).unwrap();
+        public_key.verify(&bytes, &signature).unwrap();
+    };
+
+    // A vote is signed by the plugin's key, and the plugin's state lands in the state file
+    let first = sign_vote(vote(0xab, 1_800_000_000)).vote.unwrap();
+    verify(&first);
+    let state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+    assert_eq!(state["signer"]["seq"], 1);
+    assert_eq!(state["height"], "5");
+
+    // Asked again with a later timestamp, the validator gets the first vote back: same
+    // signature, and the timestamp that signature is for
+    let again = sign_vote(vote(0xab, 1_800_000_009)).vote.unwrap();
+    assert_eq!(again.signature, first.signature);
+    assert_eq!(again.timestamp, first.timestamp);
+    verify(&again);
+
+    // A vote for another block at the same height/round/step is answered with an error
+    let conflict = sign_vote(vote(0xee, 1_800_000_000));
+    assert!(conflict.error.is_some(), "{conflict:?}");
+
+    process.kill().unwrap();
+    process.wait().unwrap();
 }

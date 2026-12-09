@@ -3,6 +3,8 @@ addr = "https://vault.example.com:8200"
 # ca_cert = "$KMS_HOME/secrets/vault-ca.pem"
 # namespace = "my-namespace"
 # transit_mount = "transit"
+# engine = "signer"   # use the vsign signer plugin instead of transit (see README.vault.md)
+# signer_mount = "signer"
 auth = { method = "approle", role_id = "REPLACE-WITH-ROLE-ID", secret_id_file = "$KMS_HOME/secrets/vault-secret-id" }
 # auth = { method = "token", token_file = "/var/run/vault-agent/token" }
 signing_keys = [

@@ -7,6 +7,9 @@ use std::path::PathBuf;
 /// Default mount point of the transit secrets engine
 const DEFAULT_TRANSIT_MOUNT: &str = "transit";
 
+/// Default mount point of the vsign signer plugin
+const DEFAULT_SIGNER_MOUNT: &str = "signer";
+
 /// Default mount point of the AppRole auth method
 const DEFAULT_APPROLE_MOUNT: &str = "approle";
 
@@ -34,9 +37,17 @@ pub struct VaultConfig {
     #[serde(default)]
     pub ca_cert: Option<PathBuf>,
 
+    /// Which secrets engine signs: `transit` (default) or `signer`, the vsign signer plugin
+    #[serde(default)]
+    pub engine: Engine,
+
     /// Mount point of the transit secrets engine
     #[serde(default = "default_transit_mount")]
     pub transit_mount: String,
+
+    /// Mount point of the vsign signer plugin
+    #[serde(default = "default_signer_mount")]
+    pub signer_mount: String,
 
     /// Per-request timeout in milliseconds (default: 500)
     #[serde(default = "default_timeout_ms")]
@@ -50,9 +61,23 @@ pub struct VaultConfig {
     pub signing_keys: Vec<SigningKeyConfig>,
 }
 
-/// Vault authentication method
+/// The secrets engine that holds the keys and signs
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    /// The transit secrets engine. It signs whatever it is asked to: double-sign protection
+    /// is the local state file alone.
+    #[default]
+    Transit,
+
+    /// The vsign signer plugin. It keeps the last-signed state next to the key and refuses
+    /// anything that would be a double sign.
+    Signer,
+}
+
+/// Vault authentication method, selected with `method = "token"` or `method = "approle"`
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(tag = "method", rename_all = "lowercase", deny_unknown_fields)]
 pub enum AuthConfig {
     /// Read a Vault token from a file.
     ///
@@ -84,10 +109,10 @@ pub struct SigningKeyConfig {
     /// Chains this signing key is authorized to be used from
     pub chain_ids: Vec<chain::Id>,
 
-    /// Name of the `ed25519` transit key
+    /// Name of the `ed25519` key in the transit engine or the signer plugin
     pub key_name: String,
 
-    /// Version of the transit key to sign with (default: latest at startup).
+    /// Version of the transit key to sign with (default: latest at startup). Transit only.
     ///
     /// The public key is read once at startup, so tmkms keeps signing with that
     /// version even if the key is rotated in Vault while it is running.
@@ -97,6 +122,10 @@ pub struct SigningKeyConfig {
 
 fn default_transit_mount() -> String {
     DEFAULT_TRANSIT_MOUNT.to_owned()
+}
+
+fn default_signer_mount() -> String {
+    DEFAULT_SIGNER_MOUNT.to_owned()
 }
 
 fn default_approle_mount() -> String {

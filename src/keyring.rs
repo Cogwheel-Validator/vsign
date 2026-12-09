@@ -18,6 +18,23 @@ use cometbft::{CometbftKey, account};
 /// File encoding for software-backed secret keys
 pub type SecretKeyEncoding = subtle_encoding::Base64;
 
+/// The result of signing a consensus message with whichever key the keyring holds.
+///
+/// See [`ed25519::ConsensusSignature`] for the fields.
+pub struct ConsensusSignature {
+    /// Signature of the vote or proposal
+    pub signature: Signature,
+
+    /// The bytes the signature is over, when they are not the bytes that were asked for
+    pub signed_bytes: Option<Vec<u8>>,
+
+    /// Signature of the vote extension, if one was given
+    pub extension_signature: Option<Signature>,
+
+    /// State of the signer after this signature, for signers that track it
+    pub signer_mark: Option<chain::state::SignerMark>,
+}
+
 /// Signing keyring
 pub struct KeyRing {
     /// ECDSA keys in the keyring
@@ -130,10 +147,10 @@ impl KeyRing {
     /// Get ECDSA public key bytes for a given account ID
     pub fn get_account_pubkey(&self, account_id: account::Id) -> Option<cometbft::PublicKey> {
         for key in self.ecdsa_keys.keys() {
-            if let CometbftKey::AccountKey(pk) = key {
-                if account_id == account::Id::from(*pk) {
-                    return Some(*pk);
-                }
+            if let CometbftKey::AccountKey(pk) = key
+                && account_id == account::Id::from(*pk)
+            {
+                return Some(*pk);
             }
         }
 
@@ -147,10 +164,10 @@ impl KeyRing {
         msg: &[u8],
     ) -> Result<ecdsa::Signature, Error> {
         for (key, signer) in &self.ecdsa_keys {
-            if let CometbftKey::AccountKey(pk) = key {
-                if account_id == account::Id::from(*pk) {
-                    return signer.sign(msg);
-                }
+            if let CometbftKey::AccountKey(pk) = key
+                && account_id == account::Id::from(*pk)
+            {
+                return signer.sign(msg);
             }
         }
 
@@ -159,6 +176,44 @@ impl KeyRing {
             "no ECDSA key in keyring for account ID: {}",
             account_id
         )
+    }
+
+    /// Sign a vote or proposal, and its vote extension if any, with the consensus key
+    pub fn sign_consensus(
+        &self,
+        public_key: Option<&CometbftKey>,
+        msg: &[u8],
+        extension: Option<&[u8]>,
+    ) -> Result<ConsensusSignature, Error> {
+        if self.ed25519_keys.len() > 1 || self.ecdsa_keys.len() > 1 {
+            fail!(SigningError, "expected only one key in keyring");
+        }
+
+        let ed25519_signer = match public_key {
+            Some(public_key) => self.ed25519_keys.get(public_key),
+            None => self.ed25519_keys.values().next(),
+        };
+
+        if let Some(signer) = ed25519_signer {
+            let signed = signer.sign_consensus(msg, extension)?;
+
+            return Ok(ConsensusSignature {
+                signature: Signature::Ed25519(signed.signature),
+                signed_bytes: signed.signed_bytes,
+                extension_signature: signed.extension_signature.map(Signature::Ed25519),
+                signer_mark: signed.signer_mark,
+            });
+        }
+
+        // No Ed25519 key: sign with whatever `sign` picks, one message at a time
+        Ok(ConsensusSignature {
+            signature: self.sign(public_key, msg)?,
+            signed_bytes: None,
+            extension_signature: extension
+                .map(|extension| self.sign(public_key, extension))
+                .transpose()?,
+            signer_mark: None,
+        })
     }
 
     /// Sign a message using the secret key associated with the given public key
