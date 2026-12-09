@@ -38,6 +38,8 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
+[[ "$minutes" =~ ^[0-9]+$ && "$minutes" -gt 0 ]] || { echo "--minutes takes a whole number" >&2; exit 2; }
+
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(dirname "$here")"
 [[ -f "$here/networks/$network.env" ]] || { echo "unknown network: $network" >&2; exit 2; }

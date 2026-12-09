@@ -1,0 +1,63 @@
+name: Testnet
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: Minutes to run each network for
+        type: string
+        default: "30"
+      chaos:
+        description: Restart signers and OpenBao, kill a node and run duplicate validators during the run
+        type: boolean
+        default: true
+  schedule:
+    - cron: "0 3 * * 1" # Mondays
+
+concurrency:
+  group: testnet-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  testnet:
+    # One runner per network, in parallel: the networks don't compete for CPU,
+    # so their latency and missed-block numbers stay comparable, and the run
+    # takes as long as the slowest network instead of the sum
+    strategy:
+      fail-fast: false
+      matrix:
+        network: [celestia, atomone]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - name: Run the testnet
+        run: testnet/run.sh "$NETWORK" --minutes "$MINUTES" $CHAOS
+        env:
+          NETWORK: ${{ matrix.network }}
+          MINUTES: ${{ inputs.minutes || '30' }}
+          CHAOS: ${{ inputs.chaos == false && '--no-chaos' || '' }}
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '```'
+            python3 testnet/monitor.py --report-only --work "testnet/.work/$NETWORK" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          NETWORK: ${{ matrix.network }}
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: testnet-${{ matrix.network }}
+          path: |
+            testnet/.work/${{ matrix.network }}/report.json
+            testnet/.work/${{ matrix.network }}/blocks.jsonl
+            testnet/.work/${{ matrix.network }}/events.log
+            testnet/.work/${{ matrix.network }}/chaos.jsonl
+            testnet/.work/${{ matrix.network }}/logs/
+          retention-days: 14

@@ -16,7 +16,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get update && sudo apt-get install libudev-dev
       - run: cargo check --all-features
 
   build:
@@ -24,7 +23,7 @@ jobs:
       matrix:
         toolchain:
           - stable
-          - 1.85.0 # MSRV
+          - 1.98.0 # MSRV
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -32,21 +31,20 @@ jobs:
         with:
           toolchain: ${{ matrix.toolchain }}
       - run: cargo build --no-default-features --features softsign --release
-      - run: cargo build --features=openbao --release
+      - run: cargo build --no-default-features --features openbao --release
 
   test:
     strategy:
       matrix:
         toolchain:
           - stable
-          - 1.85.0 # MSRV
+          - 1.98.0 # MSRV
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ matrix.toolchain }}
-      - run: sudo apt-get update && sudo apt-get install libudev-dev
       - run: cargo test --all-features -- --test-threads 1
 
   rustfmt:
@@ -63,10 +61,9 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.89 # pinned to prevent breakages when clippy updates
-      - run: sudo apt-get update && sudo apt-get install libudev-dev
+          toolchain: 1.100 # pinned to prevent breakages when clippy updates
       - run: rustup component add clippy
-      - run: cargo clippy --all-features
+      - run: cargo clippy --all-targets --all-features -- -D warnings
 
   plugin:
     runs-on: ubuntu-latest
@@ -84,5 +81,5 @@ jobs:
       - run: go test -race ./...
       - run: CGO_ENABLED=0 go build ./cmd/...
       - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get update && sudo apt-get install libudev-dev
       - run: VSIGN_RUST_CLIENT=1 scripts/integration.sh
+      - run: scripts/pkcs11-test.sh
