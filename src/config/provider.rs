@@ -2,13 +2,13 @@
 
 #[cfg(feature = "softsign")]
 pub mod softsign;
-#[cfg(feature = "vault")]
-pub mod vault;
+#[cfg(feature = "openbao")]
+pub mod openbao;
 
 #[cfg(feature = "softsign")]
 use self::softsign::SoftsignConfig;
-#[cfg(feature = "vault")]
-use self::vault::VaultConfig;
+#[cfg(feature = "openbao")]
+use self::openbao::OpenBaoConfig;
 
 use serde::Deserialize;
 use std::fmt;
@@ -22,10 +22,10 @@ pub struct ProviderConfig {
     #[serde(default)]
     pub softsign: Vec<SoftsignConfig>,
 
-    /// HashiCorp Vault / OpenBao transit provider configurations
-    #[cfg(feature = "vault")]
+    /// OpenBao signer plugin provider configurations
+    #[cfg(feature = "openbao")]
     #[serde(default)]
-    pub vault: Vec<VaultConfig>,
+    pub openbao: Vec<OpenBaoConfig>,
 }
 
 /// Types of cryptographic keys

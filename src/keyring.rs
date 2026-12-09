@@ -274,8 +274,8 @@ pub fn load_config(registry: &mut chain::Registry, config: &ProviderConfig) -> R
     #[cfg(feature = "softsign")]
     providers::softsign::init(registry, &config.softsign)?;
 
-    #[cfg(feature = "vault")]
-    providers::vault::init(registry, &config.vault)?;
+    #[cfg(feature = "openbao")]
+    providers::openbao::init(registry, &config.openbao)?;
 
     Ok(())
 }

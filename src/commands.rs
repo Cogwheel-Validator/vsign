@@ -1,7 +1,7 @@
 //! Subcommands of the `tmkms` command-line application
 
 pub mod init;
-#[cfg(feature = "vault")]
+#[cfg(feature = "openbao")]
 pub mod signer;
 #[cfg(feature = "softsign")]
 pub mod softsign;
@@ -11,7 +11,7 @@ pub mod version;
 #[cfg(feature = "softsign")]
 pub use self::softsign::SoftsignCommand;
 
-#[cfg(feature = "vault")]
+#[cfg(feature = "openbao")]
 pub use self::signer::SignerCommand;
 
 pub use self::{init::InitCommand, start::StartCommand, version::VersionCommand};
@@ -32,8 +32,8 @@ pub enum KmsCommand {
     #[clap(subcommand)]
     Softsign(SoftsignCommand),
 
-    /// subcommands for the Vault/OpenBao signer plugin
-    #[cfg(feature = "vault")]
+    /// subcommands for the OpenBao signer plugin
+    #[cfg(feature = "openbao")]
     #[clap(subcommand)]
     Signer(SignerCommand),
 
@@ -60,7 +60,7 @@ impl Configurable<KmsConfig> for KmsCommand {
     fn config_path(&self) -> Option<PathBuf> {
         let config = match self {
             KmsCommand::Start(start) => start.config.as_ref(),
-            #[cfg(feature = "vault")]
+            #[cfg(feature = "openbao")]
             KmsCommand::Signer(SignerCommand::Adopt(adopt)) => adopt.config.as_ref(),
             _ => return None,
         };

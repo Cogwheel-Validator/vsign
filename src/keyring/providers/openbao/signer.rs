@@ -1,14 +1,14 @@
-//! Client for the vsign signer plugin
+//! Signing keys held in the vsign signer plugin
 //!
 //! The plugin holds the consensus key together with the last-signed height/round/step and
 //! refuses anything that would be a double sign. vsign sends it the exact bytes to sign and
 //! keeps a local mark of the plugin's state (`generation` and `seq`), so that it notices when
 //! that state was re-created, went backwards, or was advanced by someone else.
 
-use super::{BASE64, BoxError, VaultClient, validate_path};
+use super::{BASE64, BoxError, OpenBaoClient, validate_path};
 use crate::{
     chain::{self, state::SignerMark},
-    config::provider::vault::SigningKeyConfig,
+    config::provider::openbao::SigningKeyConfig,
     keyring::ed25519::{self, ConsensusSignature, ConsensusSigner},
     prelude::*,
 };
@@ -109,7 +109,7 @@ struct Tracker {
 
 /// A key in the signer plugin
 pub(super) struct PluginSigningKey {
-    client: Arc<VaultClient>,
+    client: Arc<OpenBaoClient>,
     key_name: String,
     sign_path: String,
     verifying_key: ed25519_dalek::VerifyingKey,
@@ -119,18 +119,12 @@ pub(super) struct PluginSigningKey {
 impl PluginSigningKey {
     /// Load the key and line the local state up with the plugin's
     pub(super) fn new(
-        client: Arc<VaultClient>,
+        client: Arc<OpenBaoClient>,
         config: &SigningKeyConfig,
         registry: &chain::Registry,
     ) -> Result<(Self, Ed25519), BoxError> {
         let key_name = validate_path(&config.key_name, "key_name", false)?;
-        let mount = &client.signer_mount;
-
-        if config.key_version.is_some() {
-            return Err(
-                "`key_version` is for the transit engine: signer plugin keys have none".into(),
-            );
-        }
+        let mount = &client.mount;
 
         let resp = client.request(&format!("{mount}/keys/{key_name}"), None)?;
         let data = &resp["data"];
@@ -142,14 +136,10 @@ impl PluginSigningKey {
 
         // A plugin key signs for exactly one chain
         let chain_id = data["chain_id"].as_str().ok_or("key has no `chain_id`")?;
-        if config.chain_ids.len() != 1 || config.chain_ids[0].as_str() != chain_id {
+        if config.chain_id.as_str() != chain_id {
             return Err(format!(
-                "the key signs for chain `{chain_id}` only, but `chain_ids` is {:?}",
-                config
-                    .chain_ids
-                    .iter()
-                    .map(|id| id.as_str())
-                    .collect::<Vec<_>>()
+                "the key signs for chain `{chain_id}`, but it is configured for `{}`",
+                config.chain_id
             )
             .into());
         }
@@ -175,7 +165,7 @@ impl PluginSigningKey {
         let plugin_mark = parse_mark(state)?;
 
         let chain = registry
-            .get_chain(&config.chain_ids[0])
+            .get_chain(&config.chain_id)
             .ok_or_else(|| format!("chain `{chain_id}` is not configured"))?;
         let mut chain_state = chain.state.lock().unwrap_or_else(PoisonError::into_inner);
 

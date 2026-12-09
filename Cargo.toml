@@ -1,7 +1,7 @@
 [package]
 name = "vsign"
 description = """
-Vsign is a Key management system that relies on using Vault/Open Bao as a signer,
+Vsign is a key management system that signs with the vsign signer plugin for OpenBao,
 while the vsign tracks the state of the keys and the signing requests.
 """
 version = "0.1.0"
@@ -52,7 +52,7 @@ rand = "0.8"
 
 [features]
 softsign = []
-vault = ["base64", "ureq", "url"]
+openbao = ["base64", "ureq", "url"]
 
 # Enable integer overflow checks in release builds for security reasons
 [profile.release]

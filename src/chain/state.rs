@@ -22,7 +22,7 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-/// The last state of the Vault/OpenBao signer plugin this vsign has seen for a chain.
+/// The last state of the OpenBao signer plugin this vsign has seen for a chain.
 ///
 /// The plugin is the authority on what was signed. This is the local high-water mark that lets
 /// vsign notice when the plugin's state was re-created (`generation`) or went backwards (`seq`).

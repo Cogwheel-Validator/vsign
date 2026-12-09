@@ -1,0 +1,11 @@
+[[providers.openbao]]
+addr = "https://bao.example.com:8200"
+# ca_cert = "$KMS_HOME/secrets/openbao-ca.pem"
+# namespace = "my-namespace"
+# mount = "signer"
+# timeout_ms = 500
+auth = { method = "approle", role_id = "REPLACE-WITH-ROLE-ID", secret_id_file = "$KMS_HOME/secrets/openbao-secret-id" }
+# auth = { method = "token", token_file = "/var/run/openbao-agent/token" }
+signing_keys = [
+    { chain_id = "$CHAIN_ID", key_name = "vsign-consensus" },
+]

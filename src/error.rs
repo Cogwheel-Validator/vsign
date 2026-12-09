@@ -89,10 +89,10 @@ pub enum ErrorKind {
     #[error("verification failed")]
     VerificationError,
 
-    /// HashiCorp Vault / OpenBao related error
-    #[cfg(feature = "vault")]
-    #[error("Vault error")]
-    VaultError,
+    /// OpenBao related error
+    #[cfg(feature = "openbao")]
+    #[error("OpenBao error")]
+    OpenBaoError,
 
     /// Protobuf encoding error
     #[error("protobuf error")]

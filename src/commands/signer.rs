@@ -1,8 +1,8 @@
-//! `signer` subcommands: the vsign signer plugin for Vault/OpenBao
+//! `signer` subcommands: the vsign signer plugin for OpenBao
 
 use crate::{
     chain,
-    keyring::providers::vault::signer::{AdoptMode, set_adopt_mode},
+    keyring::providers::openbao::signer::{AdoptMode, set_adopt_mode},
     prelude::*,
 };
 use abscissa_core::{Command, Runnable};

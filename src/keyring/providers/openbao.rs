@@ -1,22 +1,22 @@
-//! HashiCorp Vault / OpenBao signing provider
+//! OpenBao signing provider
 //!
-//! Signs consensus messages with an `ed25519` key held in Vault: in the transit secrets
-//! engine, or in the vsign signer plugin (see [`signer`]). The private key never leaves
-//! Vault: vsign only holds a credential which is allowed to ask for signatures.
+//! Signs consensus messages with a key held in the vsign signer plugin for OpenBao (see
+//! [`signer`]). The plugin keeps the key and the last signed height/round/step together and
+//! refuses anything that would be a double sign. vsign only holds a credential which is
+//! allowed to ask it for signatures.
 
 pub mod signer;
 
 use crate::{
     chain,
-    config::provider::vault::{AuthConfig, Engine, SigningKeyConfig, VaultConfig},
+    config::provider::openbao::{AuthConfig, OpenBaoConfig},
     error::{Error, ErrorKind::*},
     keyring::{SigningProvider, ed25519},
     prelude::*,
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use cometbft::{CometbftKey, PublicKey, public_key::Ed25519};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use cometbft::{CometbftKey, PublicKey};
 use serde_json::{Value, json};
-use signature::Signer;
 use std::{
     error::Error as StdError,
     fs,
@@ -33,78 +33,48 @@ use zeroize::Zeroizing;
 
 type BoxError = Box<dyn StdError + Send + Sync>;
 
-/// Create Vault backed signer objects from the given configuration
-pub fn init(registry: &mut chain::Registry, configs: &[VaultConfig]) -> Result<(), Error> {
+/// Oldest OpenBao release the provider works with: the one the signer plugin is built for
+const MIN_OPENBAO_VERSION: (u64, u64) = (2, 7);
+
+/// Create signers for the keys in the given configuration
+pub fn init(registry: &mut chain::Registry, configs: &[OpenBaoConfig]) -> Result<(), Error> {
     for config in configs {
         let client = Arc::new(
-            VaultClient::new(config)
-                .map_err(|e| format_err!(VaultError, "failed to create Vault client: {}", e))?,
+            OpenBaoClient::new(config)
+                .map_err(|e| format_err!(OpenBaoError, "OpenBao at `{}`: {}", config.addr, e))?,
         );
 
         for key in &config.signing_keys {
-            add_key(registry, key, client.clone())?;
+            let (signing_key, public_key) =
+                signer::PluginSigningKey::new(client.clone(), key, registry).map_err(|e| {
+                    format_err!(OpenBaoError, "signer plugin key `{}`: {}", key.key_name, e)
+                })?;
+
+            let signer = ed25519::Signer::new_consensus_only(
+                SigningProvider::OpenBao,
+                CometbftKey::ConsensusKey(PublicKey::from(public_key)),
+                Arc::new(signing_key),
+            );
+
+            registry.add_consensus_key(&key.chain_id, signer)?;
         }
     }
 
     Ok(())
 }
 
-fn add_key(
-    registry: &mut chain::Registry,
-    config: &SigningKeyConfig,
-    client: Arc<VaultClient>,
-) -> Result<(), Error> {
-    if client.engine == Engine::Signer {
-        let (signing_key, public_key) = signer::PluginSigningKey::new(client, config, registry)
-            .map_err(|e| {
-                format_err!(VaultError, "signer plugin key `{}`: {}", config.key_name, e)
-            })?;
-
-        let signer = ed25519::Signer::new_consensus_only(
-            SigningProvider::Vault,
-            CometbftKey::ConsensusKey(PublicKey::from(public_key)),
-            Arc::new(signing_key),
-        );
-
-        return registry.add_consensus_key(&config.chain_ids[0], signer);
-    }
-
-    let (signing_key, public_key) = VaultSigningKey::new(client, config).map_err(|e| {
-        format_err!(
-            VaultError,
-            "failed to load transit key `{}`: {}",
-            config.key_name,
-            e
-        )
-    })?;
-
-    let signer = ed25519::Signer::new(
-        SigningProvider::Vault,
-        CometbftKey::ConsensusKey(PublicKey::from(public_key)),
-        Box::new(signing_key),
-    );
-
-    for chain_id in &config.chain_ids {
-        registry.add_consensus_key(chain_id, signer.clone())?;
-    }
-
-    Ok(())
-}
-
-/// Minimal Vault HTTP API client
-struct VaultClient {
+/// Minimal OpenBao HTTP API client
+struct OpenBaoClient {
     agent: Agent,
     base_url: String,
     namespace: Option<String>,
-    engine: Engine,
-    transit_mount: String,
-    signer_mount: String,
+    mount: String,
     auth: AuthConfig,
     token: Mutex<Zeroizing<String>>,
 }
 
-impl VaultClient {
-    fn new(config: &VaultConfig) -> Result<Self, BoxError> {
+impl OpenBaoClient {
+    fn new(config: &OpenBaoConfig) -> Result<Self, BoxError> {
         let addr =
             Url::parse(&config.addr).map_err(|e| format!("`addr` is not a valid URL: {e}"))?;
 
@@ -117,8 +87,8 @@ impl VaultClient {
 
         match addr.scheme() {
             "https" => (),
-            // Vault tokens are sent in the clear over plain HTTP, so only allow it locally
-            // (e.g. a Vault Agent listener)
+            // Tokens are sent in the clear over plain HTTP, so only allow it locally
+            // (e.g. an OpenBao Agent listener)
             "http" if is_loopback => (),
             scheme => {
                 return Err(format!(
@@ -149,15 +119,14 @@ impl VaultClient {
         let agent: Agent = Agent::config_builder()
             .tls_config(tls.build())
             .timeout_global(Some(Duration::from_millis(config.timeout_ms)))
-            // Errors are handled here, so that Vault's error messages can be reported
+            // Errors are handled here, so that OpenBao's error messages can be reported
             .http_status_as_error(false)
-            // Never forward the Vault token to another host
+            // Never forward the token to another host
             .max_redirects(0)
             .build()
             .into();
 
-        let transit_mount = validate_path(&config.transit_mount, "transit_mount", true)?;
-        let signer_mount = validate_path(&config.signer_mount, "signer_mount", true)?;
+        let mount = validate_path(&config.mount, "mount", true)?;
 
         let auth = match &config.auth {
             AuthConfig::Approle {
@@ -176,12 +145,12 @@ impl VaultClient {
             agent,
             base_url: addr.as_str().trim_end_matches('/').to_owned(),
             namespace: config.namespace.clone(),
-            engine: config.engine,
-            transit_mount,
-            signer_mount,
+            mount,
             auth,
             token: Mutex::new(Zeroizing::new(String::new())),
         };
+
+        client.check_version()?;
 
         // Fail at startup, rather than on the first signing request, if we can't log in
         let token = client.obtain_token()?;
@@ -191,6 +160,28 @@ impl VaultClient {
             .unwrap_or_else(PoisonError::into_inner) = token;
 
         Ok(client)
+    }
+
+    /// Refuse servers older than [`MIN_OPENBAO_VERSION`]. `sys/seal-status` needs no token.
+    fn check_version(&self) -> Result<(), BoxError> {
+        let (status, resp) = self.send(None, None, "sys/seal-status")?;
+        let resp = check_status(status, resp)?;
+        let version = resp["version"]
+            .as_str()
+            .ok_or("`sys/seal-status` reports no `version`")?;
+
+        let parsed = parse_version(version)
+            .ok_or_else(|| format!("can't parse the server version `{version}`"))?;
+
+        if parsed < MIN_OPENBAO_VERSION {
+            return Err(format!(
+                "the server runs version {version}, OpenBao {}.{} or later is required",
+                MIN_OPENBAO_VERSION.0, MIN_OPENBAO_VERSION.1
+            )
+            .into());
+        }
+
+        Ok(())
     }
 
     /// Get a fresh token from the configured auth method
@@ -226,7 +217,7 @@ impl VaultClient {
         }
     }
 
-    /// Replace `stale` (which Vault rejected) with a new token.
+    /// Replace `stale` (which OpenBao rejected) with a new token.
     ///
     /// If another thread already did so, its token is used instead of logging in again.
     fn refresh_token(&self, stale: &str) -> Result<Zeroizing<String>, BoxError> {
@@ -252,6 +243,7 @@ impl VaultClient {
 
         macro_rules! headers {
             ($req:expr) => {{
+                // OpenBao kept the `X-Vault-*` header names of the API it forked
                 let mut req = $req.header("X-Vault-Request", "true");
                 if let Some(token) = token {
                     req = req.header("X-Vault-Token", token);
@@ -275,7 +267,7 @@ impl VaultClient {
             .read_to_string()
             .map_err(|e| format!("failed to read response from `{url}`: {e}"))?;
 
-        // Vault returns `204 No Content` for some successful requests
+        // OpenBao returns `204 No Content` for some successful requests
         let json = if text.trim().is_empty() {
             Value::Null
         } else {
@@ -287,7 +279,7 @@ impl VaultClient {
         Ok((status, json))
     }
 
-    /// Send an authenticated request, logging in again if Vault rejects the token
+    /// Send an authenticated request, logging in again if OpenBao rejects the token
     fn request(&self, path: &str, body: Option<&Value>) -> Result<Value, BoxError> {
         let mut token = self
             .token
@@ -297,7 +289,7 @@ impl VaultClient {
 
         let (mut status, mut resp) = self.send(Some(&token), body, path)?;
 
-        // Vault answers `403` for expired, revoked and otherwise invalid tokens
+        // OpenBao answers `403` for expired, revoked and otherwise invalid tokens
         if status == 403 {
             let fresh = self.refresh_token(&token)?;
 
@@ -311,7 +303,7 @@ impl VaultClient {
     }
 }
 
-/// Turn a non-2xx Vault response into an error containing Vault's error messages
+/// Turn a non-2xx response into an error containing OpenBao's error messages
 fn check_status(status: u16, resp: Value) -> Result<Value, BoxError> {
     if (200..300).contains(&status) {
         return Ok(resp);
@@ -328,7 +320,13 @@ fn check_status(status: u16, resp: Value) -> Result<Value, BoxError> {
         })
         .unwrap_or_default();
 
-    Err(format!("Vault returned HTTP {status}: {errors}").into())
+    Err(format!("OpenBao returned HTTP {status}: {errors}").into())
+}
+
+/// `major.minor` of a version like `2.7.3`, `v2.7.0` or `2.8.0-beta20261201`
+fn parse_version(version: &str) -> Option<(u64, u64)> {
+    let mut parts = version.trim_start_matches('v').split(['.', '-', '+']);
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
 /// Read a file containing a secret, stripping surrounding whitespace
@@ -391,133 +389,16 @@ fn validate_path(value: &str, what: &str, allow_slash: bool) -> Result<String, B
     }
 }
 
-/// An `ed25519` transit key
-struct VaultSigningKey {
-    client: Arc<VaultClient>,
-    sign_path: String,
-    version: u32,
-    verifying_key: ed25519_dalek::VerifyingKey,
-}
-
-impl VaultSigningKey {
-    fn new(
-        client: Arc<VaultClient>,
-        config: &SigningKeyConfig,
-    ) -> Result<(Self, Ed25519), BoxError> {
-        let key_name = validate_path(&config.key_name, "key_name", false)?;
-
-        let resp = client.request(&format!("{}/keys/{key_name}", client.transit_mount), None)?;
-        let data = &resp["data"];
-
-        let key_type = data["type"].as_str().unwrap_or_default();
-        if key_type != "ed25519" {
-            return Err(format!("expected a key of type `ed25519`, found `{key_type}`").into());
-        }
-
-        if data["exportable"].as_bool() == Some(true) {
-            warn!(
-                "Vault transit key `{}` is exportable: anyone allowed to call \
-                 `{}/export` can extract the private key. Use a non-exportable key.",
-                key_name, client.transit_mount
-            );
-        }
-
-        let version = match config.key_version {
-            Some(version) => version,
-            None => data["latest_version"]
-                .as_u64()
-                .and_then(|version| u32::try_from(version).ok())
-                .ok_or("key has no `latest_version`")?,
-        };
-
-        let public_key = data["keys"][version.to_string()]["public_key"]
-            .as_str()
-            .ok_or_else(|| format!("key has no version {version}"))?;
-
-        let public_key: [u8; 32] = BASE64
-            .decode(public_key)
-            .map_err(|e| format!("invalid base64 public key: {e}"))?
-            .try_into()
-            .map_err(|_| "public key is not 32 bytes long")?;
-
-        let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&public_key)
-            .map_err(|e| format!("invalid ed25519 public key: {e}"))?;
-
-        let cometbft_key = Ed25519::try_from(public_key.as_slice())
-            .map_err(|e| format!("invalid ed25519 public key: {e}"))?;
-
-        info!(
-            "Vault transit key `{}` version {}: loaded ed25519 public key {}",
-            key_name,
-            version,
-            BASE64.encode(public_key)
-        );
-
-        Ok((
-            Self {
-                sign_path: format!("{}/sign/{key_name}", client.transit_mount),
-                client,
-                version,
-                verifying_key,
-            },
-            cometbft_key,
-        ))
-    }
-
-    fn sign(&self, msg: &[u8]) -> Result<ed25519::Signature, BoxError> {
-        // `ed25519` keys sign the message itself (not a prehash), as CometBFT expects
-        let body = json!({
-            "input": BASE64.encode(msg),
-            "key_version": self.version,
-        });
-
-        let resp = self.client.request(&self.sign_path, Some(&body))?;
-
-        let signature = resp["data"]["signature"]
-            .as_str()
-            .ok_or("sign response has no `data.signature`")?;
-
-        // Signatures look like `vault:v<key version>:<base64>`
-        let mut parts = signature.splitn(3, ':');
-        let signature = match (parts.next(), parts.next(), parts.next()) {
-            (Some("vault"), Some(version), Some(signature))
-                if version == format!("v{}", self.version) =>
-            {
-                signature
-            }
-            _ => return Err(format!("unexpected signature format: `{signature}`").into()),
-        };
-
-        let signature = ed25519::Signature::from_slice(
-            &BASE64
-                .decode(signature)
-                .map_err(|e| format!("invalid base64 signature: {e}"))?,
-        )
-        .map_err(|e| format!("invalid signature: {e}"))?;
-
-        // Never hand out a signature that doesn't verify with the key we registered
-        self.verifying_key
-            .verify_strict(msg, &signature)
-            .map_err(|_| "Vault returned a signature which doesn't verify with the public key")?;
-
-        Ok(signature)
-    }
-}
-
-impl Signer<ed25519::Signature> for VaultSigningKey {
-    fn try_sign(&self, msg: &[u8]) -> Result<ed25519::Signature, signature::Error> {
-        self.sign(msg).map_err(signature::Error::from_source)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::provider::vault::AuthConfig;
+    use crate::config::provider::openbao::SigningKeyConfig;
+    use base64::Engine as _;
+    use signature::Signer as _;
+    use cometbft::public_key::Ed25519;
     use std::{
         io::{Read, Write},
         net::TcpListener,
-        path::PathBuf,
     };
 
     /// A request received by the mock server
@@ -529,14 +410,23 @@ mod tests {
         body: Value,
     }
 
-    /// A minimal single-threaded HTTP server standing in for Vault
-    struct MockVault {
+    /// A minimal single-threaded HTTP server standing in for OpenBao
+    struct MockBao {
         addr: String,
         requests: Arc<Mutex<Vec<Request>>>,
     }
 
-    impl MockVault {
+    impl MockBao {
+        /// Start a server answering `sys/seal-status` with OpenBao 2.7.3, and everything
+        /// else with `handler`
         fn start(handler: impl Fn(&Request) -> (u16, Value) + Send + 'static) -> Self {
+            Self::with_version("2.7.3", handler)
+        }
+
+        fn with_version(
+            version: &'static str,
+            handler: impl Fn(&Request) -> (u16, Value) + Send + 'static,
+        ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = format!("http://{}", listener.local_addr().unwrap());
             let requests = Arc::new(Mutex::new(Vec::new()));
@@ -588,8 +478,13 @@ mod tests {
                         body: serde_json::from_slice(&body).unwrap_or(Value::Null),
                     };
 
-                    let (status, resp) = handler(&request);
-                    log.lock().unwrap().push(request);
+                    let (status, resp) = if request.path == "/v1/sys/seal-status" {
+                        (200, json!({ "sealed": false, "version": version }))
+                    } else {
+                        let answer = handler(&request);
+                        log.lock().unwrap().push(request);
+                        answer
+                    };
 
                     let resp = resp.to_string();
                     write!(
@@ -605,6 +500,7 @@ mod tests {
             Self { addr, requests }
         }
 
+        /// The requests received, without the version checks
         fn requests(&self) -> Vec<Request> {
             self.requests.lock().unwrap().clone()
         }
@@ -614,54 +510,23 @@ mod tests {
         ed25519_dalek::SigningKey::from_bytes(&[7; 32])
     }
 
-    fn key_response(key: &ed25519_dalek::SigningKey, key_type: &str) -> Value {
-        json!({ "data": {
-            "type": key_type,
-            "exportable": false,
-            "latest_version": 2,
-            "keys": {
-                "1": { "name": "ed25519", "public_key": "AAAA" },
-                "2": {
-                    "name": "ed25519",
-                    "public_key": BASE64.encode(key.verifying_key().as_bytes()),
-                },
-            },
-        }})
-    }
-
-    fn sign_response(key: &ed25519_dalek::SigningKey, req: &Request) -> Value {
-        let msg = BASE64.decode(req.body["input"].as_str().unwrap()).unwrap();
-        let sig = key.sign(&msg);
-        json!({ "data": { "signature": format!("vault:v2:{}", BASE64.encode(sig.to_bytes())) } })
-    }
-
     fn denied() -> (u16, Value) {
         (403, json!({ "errors": ["permission denied"] }))
     }
 
-    fn config(addr: &str, auth: AuthConfig) -> VaultConfig {
-        VaultConfig {
+    fn config(addr: &str, auth: AuthConfig) -> OpenBaoConfig {
+        OpenBaoConfig {
             addr: addr.to_owned(),
             namespace: None,
             ca_cert: None,
-            engine: Engine::Transit,
-            transit_mount: "transit".to_owned(),
-            signer_mount: "signer".to_owned(),
+            mount: "signer".to_owned(),
             timeout_ms: 5000,
             auth,
             signing_keys: vec![],
         }
     }
 
-    fn key_config(key_version: Option<u32>) -> SigningKeyConfig {
-        SigningKeyConfig {
-            chain_ids: vec![],
-            key_name: "consensus".to_owned(),
-            key_version,
-        }
-    }
-
-    fn token_auth(dir: &tempfile::TempDir, token: &str) -> (AuthConfig, PathBuf) {
+    fn token_auth(dir: &tempfile::TempDir, token: &str) -> (AuthConfig, std::path::PathBuf) {
         let token_file = dir.path().join("token");
         fs::write(&token_file, format!("{token}\n")).unwrap();
         (
@@ -672,171 +537,38 @@ mod tests {
         )
     }
 
-    fn load(
-        mock: &MockVault,
-        auth: AuthConfig,
-        key_version: Option<u32>,
-    ) -> Result<(VaultSigningKey, Ed25519), BoxError> {
-        let client = Arc::new(VaultClient::new(&config(&mock.addr, auth))?);
-        VaultSigningKey::new(client, &key_config(key_version))
-    }
-
     #[test]
-    fn signs_with_latest_key_version() {
-        let key = test_key();
-        let mock = MockVault::start({
-            let key = key.clone();
-            move |req| match (req.method.as_str(), req.path.as_str()) {
-                ("GET", "/v1/transit/keys/consensus") => (200, key_response(&key, "ed25519")),
-                ("POST", "/v1/transit/sign/consensus") => (200, sign_response(&key, req)),
-                _ => (404, json!({ "errors": [] })),
+    fn rejects_old_or_unknown_server_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (auth, _) = token_auth(&dir, "s.abc");
+
+        for (version, ok) in [
+            ("2.7.0", true),
+            ("v2.7.3", true),
+            ("2.8.0-beta20261201", true),
+            ("3.0.0", true),
+            ("2.6.9", false),
+            ("1.19.0", false),
+            ("dev", false),
+        ] {
+            let mock = MockBao::with_version(version, |_| (200, json!({})));
+            let result = OpenBaoClient::new(&config(&mock.addr, auth.clone()));
+            assert_eq!(result.is_ok(), ok, "{version}");
+            if !ok {
+                assert!(
+                    result.err().unwrap().to_string().contains(version),
+                    "{version}"
+                );
             }
-        });
-
-        let dir = tempfile::tempdir().unwrap();
-        let (auth, _) = token_auth(&dir, "s.abc");
-        let (signing_key, public_key) = load(&mock, auth, None).unwrap();
-
-        assert_eq!(public_key.as_bytes(), key.verifying_key().as_bytes());
-
-        let msg = b"canonical vote bytes";
-        let sig = signing_key.try_sign(msg).unwrap();
-        assert_eq!(sig.to_bytes(), key.sign(msg).to_bytes());
-
-        let requests = mock.requests();
-        assert_eq!(requests.len(), 2);
-        assert!(requests.iter().all(|r| r.token.as_deref() == Some("s.abc")));
-        assert_eq!(requests[1].body["key_version"], 2);
-        assert_eq!(requests[1].body["input"], BASE64.encode(msg));
+        }
     }
 
     #[test]
-    fn rereads_token_file_when_token_is_rejected() {
-        let key = test_key();
-        let mock = MockVault::start({
-            let key = key.clone();
-            move |req| match (req.token.as_deref(), req.path.as_str()) {
-                (Some("fresh"), "/v1/transit/keys/consensus") => {
-                    (200, key_response(&key, "ed25519"))
-                }
-                (Some("fresh"), "/v1/transit/sign/consensus") => (200, sign_response(&key, req)),
-                _ => denied(),
-            }
-        });
-
-        let dir = tempfile::tempdir().unwrap();
-        let (auth, token_file) = token_auth(&dir, "stale");
-
-        // The first request is rejected, then the token file is re-read
-        let token_file_2 = token_file.clone();
-        let rotate = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            fs::write(token_file_2, "fresh").unwrap();
-        });
-
-        let client = Arc::new(VaultClient::new(&config(&mock.addr, auth)).unwrap());
-        rotate.join().unwrap();
-
-        let (signing_key, _) = VaultSigningKey::new(client, &key_config(None)).unwrap();
-        signing_key.try_sign(b"msg").unwrap();
-
-        let tokens: Vec<_> = mock.requests().into_iter().map(|r| r.token).collect();
-        assert_eq!(
-            tokens,
-            [
-                Some("stale".to_owned()),
-                Some("fresh".to_owned()),
-                Some("fresh".to_owned())
-            ]
-        );
-    }
-
-    #[test]
-    fn approle_logs_in_again_when_token_is_rejected() {
-        let key = test_key();
-        let logins = Arc::new(Mutex::new(0));
-        let mock = MockVault::start({
-            let key = key.clone();
-            let logins = logins.clone();
-            move |req| match req.path.as_str() {
-                "/v1/auth/approle/login" => {
-                    assert_eq!(req.body["role_id"], "my-role");
-                    assert_eq!(req.body["secret_id"], "my-secret");
-                    let mut logins = logins.lock().unwrap();
-                    *logins += 1;
-                    (
-                        200,
-                        json!({ "auth": { "client_token": format!("token-{}", *logins) } }),
-                    )
-                }
-                "/v1/transit/keys/consensus" => (200, key_response(&key, "ed25519")),
-                // The first token expires after loading the key
-                "/v1/transit/sign/consensus" if req.token.as_deref() == Some("token-2") => {
-                    (200, sign_response(&key, req))
-                }
-                _ => denied(),
-            }
-        });
-
-        let dir = tempfile::tempdir().unwrap();
-        let secret_id_file = dir.path().join("secret-id");
-        fs::write(&secret_id_file, "my-secret\n").unwrap();
-
-        let auth = AuthConfig::Approle {
-            role_id: "my-role".to_owned(),
-            secret_id_file,
-            mount: "approle".to_owned(),
-        };
-
-        let (signing_key, _) = load(&mock, auth, None).unwrap();
-        signing_key.try_sign(b"msg").unwrap();
-        assert_eq!(*logins.lock().unwrap(), 2);
-    }
-
-    #[test]
-    fn rejects_signature_from_another_key() {
-        let key = test_key();
-        let other = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
-        let mock = MockVault::start(move |req| match req.path.as_str() {
-            "/v1/transit/keys/consensus" => (200, key_response(&key, "ed25519")),
-            _ => (200, sign_response(&other, req)),
-        });
-
-        let dir = tempfile::tempdir().unwrap();
-        let (auth, _) = token_auth(&dir, "s.abc");
-        let (signing_key, _) = load(&mock, auth, None).unwrap();
-
-        let err = signing_key.try_sign(b"msg").unwrap_err();
-        assert!(err.to_string().contains("doesn't verify"), "{err}");
-    }
-
-    #[test]
-    fn rejects_non_ed25519_keys() {
-        let key = test_key();
-        let mock = MockVault::start(move |_| (200, key_response(&key, "ecdsa-p256")));
-
-        let dir = tempfile::tempdir().unwrap();
-        let (auth, _) = token_auth(&dir, "s.abc");
-        let err = load(&mock, auth, None).err().unwrap();
-        assert!(err.to_string().contains("ecdsa-p256"), "{err}");
-    }
-
-    #[test]
-    fn reports_vault_errors_and_missing_key_versions() {
-        let key = test_key();
-        let mock = MockVault::start(move |req| match req.path.as_str() {
-            "/v1/transit/keys/consensus" => (200, key_response(&key, "ed25519")),
-            _ => (500, json!({ "errors": ["boom"] })),
-        });
-
-        let dir = tempfile::tempdir().unwrap();
-        let (auth, _) = token_auth(&dir, "s.abc");
-        let err = load(&mock, auth.clone(), Some(9)).err().unwrap();
-        assert!(err.to_string().contains("no version 9"), "{err}");
-
-        let (signing_key, _) = load(&mock, auth, Some(2)).unwrap();
-        let err = signing_key.try_sign(b"msg").unwrap_err();
-        assert!(err.to_string().contains("HTTP 500: boom"), "{err}");
+    fn parses_versions() {
+        assert_eq!(parse_version("2.7.3"), Some((2, 7)));
+        assert_eq!(parse_version("v2.10.0+ent"), Some((2, 10)));
+        assert_eq!(parse_version("2"), None);
+        assert_eq!(parse_version(""), None);
     }
 
     #[test]
@@ -845,58 +577,15 @@ mod tests {
         let (auth, _) = token_auth(&dir, "s.abc");
 
         for addr in [
-            "http://vault.example.com:8200",
-            "https://vault.example.com/some/path",
-            "https://vault.example.com/?x=1",
-            "vault.example.com:8200",
+            "http://bao.example.com:8200",
+            "https://bao.example.com/some/path",
+            "https://bao.example.com/?x=1",
+            "bao.example.com:8200",
         ] {
             assert!(
-                VaultClient::new(&config(addr, auth.clone())).is_err(),
+                OpenBaoClient::new(&config(addr, auth.clone())).is_err(),
                 "{addr}"
             );
-        }
-    }
-
-    /// Run against a real Vault/OpenBao server:
-    ///
-    /// ```text
-    /// TMKMS_VAULT_ADDR=http://127.0.0.1:8200 TMKMS_VAULT_KEY=tmkms-consensus \
-    /// TMKMS_VAULT_TOKEN_FILE=/path/to/token cargo test --features vault -- --ignored live
-    /// ```
-    ///
-    /// Set `TMKMS_VAULT_ROLE_ID` and `TMKMS_VAULT_SECRET_ID_FILE` to use AppRole instead,
-    /// and `TMKMS_VAULT_SLEEP_SECS` to wait between signatures (e.g. for the token to expire).
-    #[test]
-    #[ignore]
-    fn live_transit_roundtrip() {
-        let env = |name: &str| std::env::var(name).ok();
-
-        let auth = match env("TMKMS_VAULT_ROLE_ID") {
-            Some(role_id) => AuthConfig::Approle {
-                role_id,
-                secret_id_file: env("TMKMS_VAULT_SECRET_ID_FILE").unwrap().into(),
-                mount: "approle".to_owned(),
-            },
-            None => AuthConfig::Token {
-                token_file: env("TMKMS_VAULT_TOKEN_FILE").unwrap().into(),
-            },
-        };
-
-        let client =
-            Arc::new(VaultClient::new(&config(&env("TMKMS_VAULT_ADDR").unwrap(), auth)).unwrap());
-
-        let mut key_config = key_config(None);
-        key_config.key_name = env("TMKMS_VAULT_KEY").unwrap();
-        let (signing_key, public_key) = VaultSigningKey::new(client, &key_config).unwrap();
-        println!("public key: {}", BASE64.encode(public_key.as_bytes()));
-
-        for i in 0..2u8 {
-            let sig = signing_key.try_sign(&[i; 100]).unwrap();
-            println!("signature {i}: {}", BASE64.encode(sig.to_bytes()));
-
-            if let Some(secs) = env("TMKMS_VAULT_SLEEP_SECS") {
-                std::thread::sleep(Duration::from_secs(secs.parse().unwrap()));
-            }
         }
     }
 
@@ -904,16 +593,16 @@ mod tests {
     fn rejects_zero_timeout() {
         let dir = tempfile::tempdir().unwrap();
         let (auth, _) = token_auth(&dir, "s.abc");
-        let mut config = config("https://vault.example.com:8200", auth);
+        let mut config = config("https://bao.example.com:8200", auth);
         config.timeout_ms = 0;
 
-        let err = VaultClient::new(&config).err().unwrap();
+        let err = OpenBaoClient::new(&config).err().unwrap();
         assert!(err.to_string().contains("timeout_ms"), "{err}");
     }
 
     #[test]
     fn validates_path_components() {
-        assert_eq!(validate_path("/transit/", "m", true).unwrap(), "transit");
+        assert_eq!(validate_path("/signer/", "m", true).unwrap(), "signer");
         assert_eq!(validate_path("a/b-c_d.e", "m", true).unwrap(), "a/b-c_d.e");
 
         for bad in ["", "a/../b", "a b", "a?b", "a#b", "a%2fb", "a//b"] {
@@ -961,11 +650,11 @@ mod tests {
 
     /// A stand-in for the plugin: signs whatever it gets and answers with the next
     /// `(seq, reused)` from `answers`.
-    fn mock_plugin(key: &ed25519_dalek::SigningKey, answers: Vec<(u64, bool)>) -> MockVault {
+    fn mock_plugin(key: &ed25519_dalek::SigningKey, answers: Vec<(u64, bool)>) -> MockBao {
         let key = key.clone();
         let answers = Mutex::new(answers.into_iter());
 
-        MockVault::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        MockBao::start(move |req| match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/v1/signer/keys/val") => (
                 200,
                 json!({ "data": {
@@ -1003,24 +692,22 @@ mod tests {
         })
     }
 
-    fn plugin_key_config(chain_ids: &[&str]) -> SigningKeyConfig {
+    fn plugin_key_config(chain_id: &str) -> SigningKeyConfig {
         SigningKeyConfig {
-            chain_ids: chain_ids.iter().map(|id| id.parse().unwrap()).collect(),
+            chain_id: chain_id.parse().unwrap(),
             key_name: "val".to_owned(),
-            key_version: None,
         }
     }
 
     fn load_plugin_key(
-        mock: &MockVault,
+        mock: &MockBao,
         dir: &tempfile::TempDir,
         registry: &Registry,
     ) -> Result<PluginSigningKey, BoxError> {
         let (auth, _) = token_auth(dir, "s.abc");
-        let mut config = config(&mock.addr, auth);
-        config.engine = Engine::Signer;
-        let client = Arc::new(VaultClient::new(&config)?);
-        PluginSigningKey::new(client, &plugin_key_config(&[CHAIN]), registry).map(|(key, _)| key)
+        let config = config(&mock.addr, auth);
+        let client = Arc::new(OpenBaoClient::new(&config)?);
+        PluginSigningKey::new(client, &plugin_key_config(CHAIN), registry).map(|(key, _)| key)
     }
 
     #[test]
@@ -1083,17 +770,13 @@ mod tests {
         let registry = plugin_registry(&dir, Some(mark("gen-1", 5)));
 
         let (auth, _) = token_auth(&dir, "s.abc");
-        let mut config = config(&mock.addr, auth);
-        config.engine = Engine::Signer;
-        let client = Arc::new(VaultClient::new(&config).unwrap());
+        let config = config(&mock.addr, auth);
+        let client = Arc::new(OpenBaoClient::new(&config).unwrap());
 
-        for chain_ids in [&["other-chain"][..], &[CHAIN, "other-chain"][..]] {
-            let err =
-                PluginSigningKey::new(client.clone(), &plugin_key_config(chain_ids), &registry)
-                    .err()
-                    .unwrap();
-            assert!(err.to_string().contains("signs for chain"), "{err}");
-        }
+        let err = PluginSigningKey::new(client, &plugin_key_config("other-chain"), &registry)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("signs for chain"), "{err}");
     }
 
     #[test]
@@ -1168,7 +851,7 @@ mod tests {
 
         // The key can't be used to sign anything but consensus messages
         let signer = ed25519::Signer::new_consensus_only(
-            SigningProvider::Vault,
+            SigningProvider::OpenBao,
             CometbftKey::ConsensusKey(PublicKey::from(
                 Ed25519::try_from(key.verifying_key().as_bytes().as_slice()).unwrap(),
             )),
@@ -1181,7 +864,7 @@ mod tests {
     fn plugin_returns_what_it_signed_before() {
         let key = test_key();
         let earlier = b"vote with the earlier timestamp".to_vec();
-        let mock = MockVault::start({
+        let mock = MockBao::start({
             let (key, earlier) = (key.clone(), earlier.clone());
             move |req| match req.path.as_str() {
                 "/v1/signer/keys/val" => (
@@ -1218,7 +901,7 @@ mod tests {
     /// ```text
     /// VSIGN_SIGNER_ADDR=http://127.0.0.1:8200 VSIGN_SIGNER_TOKEN_FILE=/path/to/token \
     /// VSIGN_SIGNER_KEY=val VSIGN_SIGNER_CHAIN=test-chain-1 \
-    /// cargo test --features vault --lib -- --ignored live_signer_plugin --nocapture
+    /// cargo test --features openbao --lib -- --ignored live_signer_plugin --nocapture
     /// ```
     ///
     /// `plugin/scripts/integration.sh` does this when run with `VSIGN_RUST_CLIENT=1`.
@@ -1241,18 +924,16 @@ mod tests {
             })
             .unwrap();
 
-        let mut config = config(
+        let config = config(
             &env("VSIGN_SIGNER_ADDR"),
             AuthConfig::Token {
                 token_file: env("VSIGN_SIGNER_TOKEN_FILE").into(),
             },
         );
-        config.engine = Engine::Signer;
-        let client = Arc::new(VaultClient::new(&config).unwrap());
+        let client = Arc::new(OpenBaoClient::new(&config).unwrap());
         let key_config = SigningKeyConfig {
-            chain_ids: vec![chain_id.clone()],
+            chain_id: chain_id.clone(),
             key_name: env("VSIGN_SIGNER_KEY"),
-            key_version: None,
         };
 
         // A fresh state file has no mark: a normal start must refuse, `adopt` must not
@@ -1365,5 +1046,121 @@ mod tests {
             "local mark at start: {:?}",
             chain.state.lock().unwrap().signer_mark()
         );
+    }
+
+    #[test]
+    fn rereads_token_file_when_token_is_rejected() {
+        let key = test_key();
+        let plugin = mock_plugin(&key, vec![(6, false)]);
+        let mock = MockBao::start({
+            let plugin_addr = plugin.addr.clone();
+            move |req| match req.token.as_deref() {
+                Some("fresh") => forward(&plugin_addr, req),
+                _ => denied(),
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let registry = plugin_registry(&dir, Some(mark("gen-1", 5)));
+        let (auth, token_file) = token_auth(&dir, "stale");
+        let client = Arc::new(OpenBaoClient::new(&config(&mock.addr, auth)).unwrap());
+
+        // The first request is rejected, then the token file is re-read
+        fs::write(token_file, "fresh").unwrap();
+        let (signing_key, _) =
+            PluginSigningKey::new(client, &plugin_key_config(CHAIN), &registry).unwrap();
+        signing_key.sign_consensus(b"vote", None).unwrap();
+
+        let tokens: Vec<_> = mock.requests().into_iter().map(|r| r.token).collect();
+        assert_eq!(
+            tokens,
+            ["stale", "fresh", "fresh", "fresh"].map(|t| Some(t.to_owned()))
+        );
+    }
+
+    #[test]
+    fn approle_logs_in_again_when_token_is_rejected() {
+        let key = test_key();
+        let plugin = mock_plugin(&key, vec![(6, false)]);
+        let logins = Arc::new(Mutex::new(0));
+        let mock = MockBao::start({
+            let (plugin_addr, logins) = (plugin.addr.clone(), logins.clone());
+            move |req| match req.path.as_str() {
+                "/v1/auth/approle/login" => {
+                    assert_eq!(req.body["role_id"], "my-role");
+                    assert_eq!(req.body["secret_id"], "my-secret");
+                    let mut logins = logins.lock().unwrap();
+                    *logins += 1;
+                    (
+                        200,
+                        json!({ "auth": { "client_token": format!("token-{}", *logins) } }),
+                    )
+                }
+                // The first token expires after loading the key
+                "/v1/signer/sign/val" if req.token.as_deref() != Some("token-2") => denied(),
+                _ => forward(&plugin_addr, req),
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let registry = plugin_registry(&dir, Some(mark("gen-1", 5)));
+        let secret_id_file = dir.path().join("secret-id");
+        fs::write(&secret_id_file, "my-secret\n").unwrap();
+        let auth = AuthConfig::Approle {
+            role_id: "my-role".to_owned(),
+            secret_id_file,
+            mount: "approle".to_owned(),
+        };
+        let client = Arc::new(OpenBaoClient::new(&config(&mock.addr, auth)).unwrap());
+
+        let (signing_key, _) =
+            PluginSigningKey::new(client, &plugin_key_config(CHAIN), &registry).unwrap();
+        signing_key.sign_consensus(b"vote", None).unwrap();
+        assert_eq!(*logins.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn rejects_signatures_from_another_key_and_reports_errors() {
+        let key = test_key();
+        let other = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
+        let honest = mock_plugin(&key, vec![]);
+        let liar = mock_plugin(&other, vec![(6, false)]);
+        let mock = MockBao::start({
+            let (honest, liar) = (honest.addr.clone(), liar.addr.clone());
+            move |req| match req.path.as_str() {
+                "/v1/signer/sign/val" if req.body["sign_bytes"] == BASE64.encode(b"boom") => {
+                    (500, json!({ "errors": ["boom"] }))
+                }
+                "/v1/signer/sign/val" => forward(&liar, req),
+                _ => forward(&honest, req),
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let registry = plugin_registry(&dir, Some(mark("gen-1", 5)));
+        let signing_key = load_plugin_key(&mock, &dir, &registry).unwrap();
+
+        let err = signing_key.sign_consensus(b"boom", None).err().unwrap();
+        assert!(err.to_string().contains("HTTP 500: boom"), "{err}");
+
+        let err = signing_key.sign_consensus(b"vote", None).err().unwrap();
+        assert!(err.to_string().contains("doesn't verify"), "{err}");
+    }
+
+    /// Pass a request on to another mock server and return its answer
+    fn forward(addr: &str, req: &Request) -> (u16, Value) {
+        let agent: Agent = Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let url = format!("{addr}{}", req.path);
+        let mut resp = match req.method.as_str() {
+            "POST" => agent.post(&url).send_json(&req.body),
+            _ => agent.get(&url).call(),
+        }
+        .unwrap();
+        let status = resp.status().as_u16();
+        let body = resp.body_mut().read_to_string().unwrap();
+        (status, serde_json::from_str(&body).unwrap_or(Value::Null))
     }
 }

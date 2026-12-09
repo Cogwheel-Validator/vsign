@@ -3,10 +3,10 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs, rust_2018_idioms, unused_qualifications)]
 
-#[cfg(not(any(feature = "softsign", feature = "vault")))]
+#[cfg(not(any(feature = "softsign", feature = "openbao")))]
 compile_error!(
     "please enable one of the following backends with cargo's --features argument: \
-     softsign or vault (e.g. --features=vault)"
+     softsign or openbao (e.g. --features=openbao)"
 );
 
 pub mod application;

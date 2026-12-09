@@ -3,8 +3,8 @@
 #[cfg(feature = "softsign")]
 pub mod softsign;
 
-#[cfg(feature = "vault")]
-pub mod vault;
+#[cfg(feature = "openbao")]
+pub mod openbao;
 
 use std::fmt::{self, Display};
 
@@ -15,9 +15,9 @@ pub enum SigningProvider {
     #[cfg(feature = "softsign")]
     SoftSign,
 
-    /// HashiCorp Vault / OpenBao transit signer
-    #[cfg(feature = "vault")]
-    Vault,
+    /// vsign signer plugin for OpenBao
+    #[cfg(feature = "openbao")]
+    OpenBao,
 }
 
 impl Display for SigningProvider {
@@ -26,8 +26,8 @@ impl Display for SigningProvider {
             #[cfg(feature = "softsign")]
             SigningProvider::SoftSign => write!(f, "softsign"),
 
-            #[cfg(feature = "vault")]
-            SigningProvider::Vault => write!(f, "vault"),
+            #[cfg(feature = "openbao")]
+            SigningProvider::OpenBao => write!(f, "openbao"),
         }
     }
 }

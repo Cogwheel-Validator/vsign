@@ -644,12 +644,11 @@ fn live_signer_plugin_through_vsignd() {
             addr = "unix://{}"
             chain_id = "{chain_id}"
 
-            [[providers.vault]]
+            [[providers.openbao]]
             addr = "{addr}"
-            engine = "signer"
             timeout_ms = 5000
             auth = {{ method = "token", token_file = "{token_file}" }}
-            signing_keys = [{{ chain_ids = ["{chain_id}"], key_name = "{key_name}" }}]
+            signing_keys = [{{ chain_id = "{chain_id}", key_name = "{key_name}" }}]
         "#,
             state_file.display(),
             socket_path.display(),

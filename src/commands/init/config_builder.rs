@@ -74,8 +74,8 @@ impl ConfigBuilder {
         #[cfg(feature = "softsign")]
         self.add_softsign_provider_config();
 
-        #[cfg(feature = "vault")]
-        self.add_vault_provider_config();
+        #[cfg(feature = "openbao")]
+        self.add_openbao_provider_config();
     }
 
     /// Add `[[validator]]` configurations
@@ -91,11 +91,11 @@ impl ConfigBuilder {
         self.add_template_with_chain_id(include_str!("templates/keyring/softsign_consensus.toml"));
     }
 
-    /// Add `[[provider.vault]]` configuration
-    #[cfg(feature = "vault")]
-    fn add_vault_provider_config(&mut self) {
-        self.add_str("### HashiCorp Vault / OpenBao Signer Configuration\n\n");
-        self.add_template_with_chain_id(include_str!("templates/keyring/vault.toml"));
+    /// Add `[[providers.openbao]]` configuration
+    #[cfg(feature = "openbao")]
+    fn add_openbao_provider_config(&mut self) {
+        self.add_str("### OpenBao Signer Plugin Configuration\n\n");
+        self.add_template_with_chain_id(include_str!("templates/keyring/openbao.toml"));
     }
 
     /// Append a template to the config file, substituting `$KMS_HOME`

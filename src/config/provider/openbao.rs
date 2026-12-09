@@ -1,0 +1,102 @@
+//! Configuration for the OpenBao signer plugin provider
+
+use crate::chain;
+use serde::Deserialize;
+use std::path::PathBuf;
+
+/// Default mount point of the vsign signer plugin
+const DEFAULT_MOUNT: &str = "signer";
+
+/// Default mount point of the AppRole auth method
+const DEFAULT_APPROLE_MOUNT: &str = "approle";
+
+/// Default timeout for a single request to OpenBao, in milliseconds.
+///
+/// A signature that arrives after the consensus round moved on is a missed vote anyway, so
+/// this stays well below CometBFT's round timeouts.
+const DEFAULT_TIMEOUT_MS: u64 = 500;
+
+/// The (optional) `[[providers.openbao]]` config section
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenBaoConfig {
+    /// Address of the OpenBao server, e.g. `https://bao.example.com:8200`
+    ///
+    /// Must be an `https` URL, except for loopback addresses (e.g. a local OpenBao Agent).
+    pub addr: String,
+
+    /// OpenBao namespace (sent as `X-Vault-Namespace`)
+    #[serde(default)]
+    pub namespace: Option<String>,
+
+    /// PEM file containing the CA certificate(s) used to verify the server.
+    ///
+    /// If unset, the built-in Mozilla root certificates are used.
+    #[serde(default)]
+    pub ca_cert: Option<PathBuf>,
+
+    /// Mount point of the vsign signer plugin
+    #[serde(default = "default_mount")]
+    pub mount: String,
+
+    /// Per-request timeout in milliseconds (default: 500)
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+
+    /// How to authenticate to OpenBao
+    pub auth: AuthConfig,
+
+    /// List of signing keys
+    #[serde(default)]
+    pub signing_keys: Vec<SigningKeyConfig>,
+}
+
+/// Authentication method, selected with `method = "token"` or `method = "approle"`
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "method", rename_all = "lowercase", deny_unknown_fields)]
+pub enum AuthConfig {
+    /// Read a token from a file.
+    ///
+    /// The file is re-read whenever OpenBao rejects the current token, so this works
+    /// with an OpenBao Agent `file` sink which keeps the token fresh.
+    Token {
+        /// File containing the token
+        token_file: PathBuf,
+    },
+
+    /// Log in with AppRole, and log in again whenever the token is rejected
+    Approle {
+        /// AppRole role ID
+        role_id: String,
+
+        /// File containing the AppRole secret ID (re-read on every login)
+        secret_id_file: PathBuf,
+
+        /// Mount point of the AppRole auth method
+        #[serde(default = "default_approle_mount")]
+        mount: String,
+    },
+}
+
+/// Signing key configuration
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SigningKeyConfig {
+    /// Chain the key signs for. A signer plugin key is bound to exactly one chain.
+    pub chain_id: chain::Id,
+
+    /// Name of the key in the signer plugin
+    pub key_name: String,
+}
+
+fn default_mount() -> String {
+    DEFAULT_MOUNT.to_owned()
+}
+
+fn default_approle_mount() -> String {
+    DEFAULT_APPROLE_MOUNT.to_owned()
+}
+
+fn default_timeout_ms() -> u64 {
+    DEFAULT_TIMEOUT_MS
+}
