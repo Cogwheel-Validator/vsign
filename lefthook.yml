@@ -1,0 +1,26 @@
+#   Refer for explanation to following link:
+#   https://lefthook.dev/configuration/
+#
+pre-push:
+  jobs:
+    - name: packages audit
+      tags:
+        - rust
+      run: cargo audit
+
+commit-msg:
+  commands:
+    conventional-commit:
+      run: cog verify --file {1}
+    require-scope:
+      run: scripts/require-scope.sh {1}
+    typos:
+      run: typos {1}
+
+pre-commit:
+  parallel: true
+  jobs:
+    - name: rust lint
+      tags:
+        -  rust
+      run: cargo clippy --all-targets --all-features -- -D warnings

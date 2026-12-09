@@ -1,0 +1,12 @@
+{
+    "auto_indent":"syntax_aware",
+    "hard_tabs": false,
+    "tab_size": 4,
+    "lsp": {
+        "rust-analyzer": {
+          "initialization_options": {
+            "cargo": { "features": ["vault", "softsign"] }
+          }
+        }
+      }
+}

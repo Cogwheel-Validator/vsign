@@ -1,0 +1,2 @@
+scopes = ["ci", "repo", "kms", "plugin"]
+ignore_merge_commits = true

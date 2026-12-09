@@ -7,3 +7,8 @@ tmkms.toml
 *.swp
 
 \.idea/
+
+# Local OpenBao/Vault server binaries and plugin build output
+/bin/
+/plugin/dist/
+**/*priv_validator_state.json.lock
