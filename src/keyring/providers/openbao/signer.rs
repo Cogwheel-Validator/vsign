@@ -11,6 +11,7 @@ use crate::{
     config::provider::openbao::SigningKeyConfig,
     keyring::ed25519::{self, ConsensusSignature, ConsensusSigner},
     prelude::*,
+    proto::privval::celestia::SignRawBytesRequest,
 };
 use base64::Engine as _;
 use cometbft::public_key::Ed25519;
@@ -112,6 +113,7 @@ pub(super) struct PluginSigningKey {
     client: Arc<OpenBaoClient>,
     key_name: String,
     sign_path: String,
+    sign_raw_path: String,
     verifying_key: ed25519_dalek::VerifyingKey,
     tracker: Mutex<Tracker>,
 }
@@ -212,6 +214,7 @@ impl PluginSigningKey {
         Ok((
             Self {
                 sign_path: format!("{mount}/sign/{key_name}"),
+                sign_raw_path: format!("{mount}/sign-raw/{key_name}"),
                 client,
                 key_name,
                 verifying_key,
@@ -319,6 +322,25 @@ impl PluginSigningKey {
     }
 }
 
+impl PluginSigningKey {
+    /// Ask the plugin to sign a raw-bytes request. It builds the domain-separated envelope
+    /// itself; the signature is checked against the same envelope built here.
+    fn sign_raw(&self, req: &SignRawBytesRequest) -> Result<ed25519::Signature, BoxError> {
+        let body = json!({
+            "chain_id": req.chain_id,
+            "unique_id": req.unique_id,
+            "raw_bytes": BASE64.encode(&req.raw_bytes),
+        });
+
+        let resp = self.client.request(&self.sign_raw_path, Some(&body))?;
+        self.verified_signature(
+            &resp["data"],
+            "signature",
+            &ed25519::raw_bytes_sign_bytes(req),
+        )
+    }
+}
+
 impl ConsensusSigner for PluginSigningKey {
     fn sign_consensus(
         &self,
@@ -327,6 +349,13 @@ impl ConsensusSigner for PluginSigningKey {
     ) -> Result<ConsensusSignature, signature::Error> {
         self.sign(msg, extension)
             .map_err(signature::Error::from_source)
+    }
+
+    fn sign_raw_bytes(
+        &self,
+        req: &SignRawBytesRequest,
+    ) -> Result<ed25519::Signature, signature::Error> {
+        self.sign_raw(req).map_err(signature::Error::from_source)
     }
 }
 

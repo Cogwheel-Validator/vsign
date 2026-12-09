@@ -12,7 +12,6 @@ use crate::{
 };
 use cometbft::{CometbftKey, consensus};
 use cometbft_config::net;
-use prost::Message;
 use std::{os::unix::net::UnixStream, time::Instant};
 
 /// Encrypted session with a validator node
@@ -231,9 +230,6 @@ impl Session {
         &mut self,
         req: proto::privval::celestia::SignRawBytesRequest,
     ) -> Result<Response, Error> {
-        /// Domain separation prefix to prevent confusion with consensus message signatures.
-        const PREFIX: &[u8] = b"COMET::RAW_BYTES::SIGN";
-
         ensure!(
             req.chain_id == self.config.chain_id.as_str(),
             ChainIdError,
@@ -259,13 +255,8 @@ impl Session {
             &self.config.chain_id,
         );
 
-        let mut signable_bytes = Vec::from(PREFIX);
-        req.encode_length_delimited(&mut signable_bytes)?;
-
-        // TODO(tarcieri): support for non-default public keys
-        let public_key = None;
         let started_at = Instant::now();
-        let sig = chain.keyring.sign(public_key, &signable_bytes)?;
+        let sig = chain.keyring.sign_raw_bytes(&req)?;
 
         info!(
             "[{}@{}] signed raw bytes: {} ({} ms)",

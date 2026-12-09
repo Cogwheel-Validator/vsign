@@ -503,7 +503,9 @@ fn validate_path(value: &str, what: &str, allow_slash: bool) -> Result<String, B
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::provider::openbao::SigningKeyConfig;
+    use crate::{
+        config::provider::openbao::SigningKeyConfig, proto::privval::celestia::SignRawBytesRequest,
+    };
     use base64::Engine as _;
     use cometbft::public_key::Ed25519;
     use signature::Signer as _;
@@ -783,6 +785,20 @@ mod tests {
                     "step": "precommit", "paused": false,
                 }}),
             ),
+            ("POST", "/v1/signer/sign-raw/val") => {
+                let req = SignRawBytesRequest {
+                    chain_id: req.body["chain_id"].as_str().unwrap().to_owned(),
+                    raw_bytes: BASE64
+                        .decode(req.body["raw_bytes"].as_str().unwrap())
+                        .unwrap(),
+                    unique_id: req.body["unique_id"].as_str().unwrap().to_owned(),
+                };
+                let bytes = ed25519::raw_bytes_sign_bytes(&req);
+                (
+                    200,
+                    json!({ "data": { "signature": BASE64.encode(key.sign(&bytes).to_bytes()) }}),
+                )
+            }
             ("POST", "/v1/signer/sign/val") => {
                 let msg = BASE64
                     .decode(req.body["sign_bytes"].as_str().unwrap())
@@ -874,6 +890,33 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.to_string().contains("vsign signer adopt"), "{err}");
+    }
+
+    #[test]
+    fn plugin_signs_raw_bytes_in_the_celestia_envelope() {
+        let key = test_key();
+        let mock = mock_plugin(&key, vec![]);
+        let dir = tempfile::tempdir().unwrap();
+        let registry = plugin_registry(&dir, Some(mark("gen-1", 5)));
+        let signing_key = load_plugin_key(&mock, &dir, &registry).unwrap();
+
+        let req = SignRawBytesRequest {
+            chain_id: CHAIN.to_owned(),
+            raw_bytes: b"commitment".to_vec(),
+            unique_id: "compactBlock".to_owned(),
+        };
+        let sig = signing_key.sign_raw_bytes(&req).unwrap();
+
+        // The envelope celestia-core's RawBytesMessageSignBytes builds
+        let mut want = b"COMET::RAW_BYTES::SIGN".to_vec();
+        want.push(40);
+        want.extend_from_slice(b"\x0a\x0ctest-chain-1\x12\x0acommitment\x1a\x0ccompactBlock");
+        assert_eq!(ed25519::raw_bytes_sign_bytes(&req), want);
+        key.verifying_key().verify_strict(&want, &sig).unwrap();
+
+        let request = mock.requests().pop().unwrap();
+        assert_eq!(request.path, "/v1/signer/sign-raw/val");
+        assert_eq!(request.body["raw_bytes"], BASE64.encode(b"commitment"));
     }
 
     #[test]

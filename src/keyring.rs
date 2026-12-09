@@ -224,6 +224,20 @@ impl KeyRing {
         })
     }
 
+    /// Sign a raw-bytes request with the chain's consensus key
+    pub fn sign_raw_bytes(
+        &self,
+        req: &crate::proto::privval::celestia::SignRawBytesRequest,
+    ) -> Result<Signature, Error> {
+        let signer = self
+            .ed25519_keys
+            .values()
+            .next()
+            .ok_or_else(|| format_err!(InvalidKey, "no consensus key for raw-bytes signing"))?;
+
+        Ok(Signature::Ed25519(signer.sign_raw_bytes(req)?))
+    }
+
     /// Sign a message using the secret key associated with the given public key
     /// (if it is in our keyring)
     pub fn sign(&self, public_key: Option<&CometbftKey>, msg: &[u8]) -> Result<Signature, Error> {

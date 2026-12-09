@@ -6,13 +6,27 @@ mod verifying_key;
 pub use self::{signing_key::SigningKey, verifying_key::VerifyingKey};
 pub use ed25519::Signature;
 
+use crate::proto::privval::celestia::SignRawBytesRequest;
 use crate::{
     chain::state::SignerMark,
     error::{Error, ErrorKind::*},
     keyring::SigningProvider,
 };
 use cometbft::CometbftKey;
+use prost::Message;
 use std::sync::Arc;
+
+/// Domain separator of raw-bytes signatures (celestia-core `RawBytesSignBytesPrefix`). After
+/// it, the bytes can't parse as a canonical vote or proposal.
+pub const RAW_BYTES_PREFIX: &[u8] = b"COMET::RAW_BYTES::SIGN";
+
+/// The bytes signed for a raw-bytes request: the prefix, then the length-delimited request
+pub fn raw_bytes_sign_bytes(req: &SignRawBytesRequest) -> Vec<u8> {
+    let mut bytes = Vec::from(RAW_BYTES_PREFIX);
+    req.encode_length_delimited(&mut bytes)
+        .expect("encoding into a Vec can't fail");
+    bytes
+}
 
 /// The result of signing a consensus message
 pub struct ConsensusSignature {
@@ -43,6 +57,14 @@ pub trait ConsensusSigner: Send + Sync {
         msg: &[u8],
         extension: Option<&[u8]>,
     ) -> Result<ConsensusSignature, signature::Error>;
+
+    /// Sign a raw-bytes request (e.g. celestia-core's compact block). The signer builds the
+    /// domain-separated sign bytes itself.
+    fn sign_raw_bytes(&self, _req: &SignRawBytesRequest) -> Result<Signature, signature::Error> {
+        Err(signature::Error::from_source(
+            "this signer does not sign raw bytes",
+        ))
+    }
 }
 
 /// Stands in for the plain signer of a key that only signs consensus messages
@@ -138,5 +160,16 @@ impl Signer {
             extension_signature: extension.map(|ext| self.sign(ext)).transpose()?,
             signer_mark: None,
         })
+    }
+
+    /// Sign a raw-bytes request, over [`raw_bytes_sign_bytes`]
+    pub fn sign_raw_bytes(&self, req: &SignRawBytesRequest) -> Result<Signature, Error> {
+        if let Some(signer) = &self.consensus_signer {
+            return Ok(signer
+                .sign_raw_bytes(req)
+                .map_err(|e| format_err!(SigningError, "{}", e))?);
+        }
+
+        self.sign(&raw_bytes_sign_bytes(req))
     }
 }
