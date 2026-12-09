@@ -58,7 +58,7 @@ type Route struct {
 }
 
 // SealWrapPrefixes lists the storage prefixes that hold key material.
-var SealWrapPrefixes = []string{keyPrefix}
+var SealWrapPrefixes = []string{keyPrefix, configKey}
 
 // RootPaths lists the API paths that need the sudo capability in addition to
 // the usual ones.
@@ -89,6 +89,11 @@ func (b *Backend) Routes() []Route {
 				"allow_key_deletion": {Type: Bool, Description: "Allow deleting keys."},
 				"allow_force_init": {Type: Bool, Description: "Allow init/<chain_id> force=true, which " +
 					"discards a chain's double-sign history."},
+				"pkcs11_lib": {Type: String, Description: "PKCS#11 module for keys of backend pkcs11: an alias " +
+					"from the plugin's BAO_PKCS11_ALIASES environment, not a path. Empty removes the PKCS#11 settings."},
+				"pkcs11_token_label": {Type: String, Description: "Label of the token to use."},
+				"pkcs11_slot":        {Type: Int64, Description: "Slot of the token to use; negative unsets it."},
+				"pkcs11_pin":         {Type: String, Description: "User PIN of the token. Never returned."},
 			},
 			Handlers: map[Op]Handler{OpRead: b.readConfig, OpWrite: b.writeConfig},
 		},
@@ -106,6 +111,10 @@ func (b *Backend) Routes() []Route {
 				"private_key": {Type: String, Description: "Import this key instead of generating one (needs " +
 					"config allow_import): base64 of the " +
 					"32-byte seed, or the 64-byte priv_key.value of a priv_validator_key.json."},
+				"backend": {Type: String, Description: "stored (default): the key is kept in the plugin's " +
+					"storage. pkcs11: use an existing Ed25519 key on the configured PKCS#11 token."},
+				"pkcs11_label": {Type: String, Description: "For backend pkcs11: CKA_LABEL of the key on the token."},
+				"pkcs11_id":    {Type: String, Description: "For backend pkcs11: CKA_ID of the key, in hex."},
 			},
 			Handlers: map[Op]Handler{OpRead: b.readKey, OpWrite: b.writeKey, OpDelete: b.deleteKey},
 		},

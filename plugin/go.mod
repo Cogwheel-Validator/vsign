@@ -3,6 +3,8 @@ module github.com/Cogwheel-Validator/vsign/plugin
 go 1.27.3
 
 require (
+	github.com/openbao/go-kms-wrapping/kms/pkcs11/v2 v2.3.0
+	github.com/openbao/go-kms-wrapping/v2 v2.9.0
 	github.com/openbao/openbao/sdk/v2 v2.7.1
 	golang.org/x/sys v0.48.0
 	google.golang.org/protobuf v1.36.12
@@ -38,12 +40,12 @@ require (
 	github.com/hashicorp/yamux v0.1.2 // indirect
 	github.com/mattn/go-colorable v0.1.15 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
+	github.com/miekg/pkcs11 v1.1.2 // indirect
 	github.com/mitchellh/copystructure v1.2.0 // indirect
 	github.com/mitchellh/go-testing-interface v1.14.2-0.20210821155943-2d9075ca8770 // indirect
 	github.com/mitchellh/mapstructure v1.5.1-0.20231216201459-8508981c8b6c // indirect
 	github.com/mitchellh/reflectwalk v1.0.2 // indirect
 	github.com/oklog/run v1.2.0 // indirect
-	github.com/openbao/go-kms-wrapping/v2 v2.9.0 // indirect
 	github.com/openbao/openbao/api/v2 v2.7.0 // indirect
 	github.com/ryanuber/go-glob v1.0.0 // indirect
 	github.com/stretchr/testify v1.12.1 // indirect
@@ -55,4 +57,5 @@ require (
 	golang.org/x/time v0.15.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260918162117-cecb64721679 // indirect
 	google.golang.org/grpc v1.83.2 // indirect
+	zgo.at/zcache/v2 v2.4.1 // indirect
 )

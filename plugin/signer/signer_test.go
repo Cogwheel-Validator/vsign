@@ -469,7 +469,7 @@ func TestKeyIsWipedAfterUse(t *testing.T) {
 	seed := make([]byte, ed25519.SeedSize)
 	seed[0] = 7
 	entry := &keyEntry{Version: storageVersion, Backend: backendStored, Seed: seed}
-	signer, err := openSigner("k", entry)
+	signer, err := New().openSigner(context.Background(), nil, "k", entry)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -622,5 +622,51 @@ func TestMetrics(t *testing.T) {
 	}
 	if t.Failed() {
 		t.Log(body)
+	}
+}
+
+// PKCS#11 settings: a token must be selected, the PIN is never returned, and a
+// pkcs11 key is never created without a working token.
+func TestPKCS11ConfigAndKeyCreation(t *testing.T) {
+	b, s, ctx := New(), newMem(), context.Background()
+
+	_, err := b.writeConfig(ctx, s, args{"pkcs11_lib": "softhsm"})
+	mustRefuse(t, err, "pkcs11_token_label or pkcs11_slot")
+
+	out, err := b.writeConfig(ctx, s, args{"pkcs11_lib": "softhsm", "pkcs11_token_label": "vsign", "pkcs11_pin": "1234"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out["pkcs11_pin_set"] != true || out["pkcs11_lib"] != "softhsm" {
+		t.Fatalf("config: %v", out)
+	}
+	for _, v := range out {
+		if v == "1234" {
+			t.Fatal("the PIN was returned")
+		}
+	}
+
+	_, err = b.writeKey(ctx, s, args{"name": "hsm", "chain_id": chain, "backend": "pkcs11"})
+	mustRefuse(t, err, "pkcs11_label or pkcs11_id")
+	_, err = b.writeKey(ctx, s, args{"name": "hsm", "chain_id": chain, "backend": "pkcs11", "pkcs11_label": "k", "private_key": "AAAA"})
+	mustRefuse(t, err, "can't be imported")
+	_, err = b.writeKey(ctx, s, args{"name": "hsm", "chain_id": chain, "backend": "nope"})
+	mustRefuse(t, err, "backend must be")
+
+	// No alias is registered in this process, so the module can't be opened
+	if _, err = b.writeKey(ctx, s, args{"name": "hsm", "chain_id": chain, "backend": "pkcs11", "pkcs11_label": "k"}); err == nil {
+		t.Fatal("a pkcs11 key was created without a token")
+	}
+	if raw, _ := s.Get(ctx, keyPrefix+"hsm"); raw != nil {
+		t.Fatal("a key entry was stored anyway")
+	}
+
+	// An empty library removes the settings
+	out, err = b.writeConfig(ctx, s, args{"pkcs11_lib": ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := out["pkcs11_lib"]; ok {
+		t.Fatalf("config: %v", out)
 	}
 }

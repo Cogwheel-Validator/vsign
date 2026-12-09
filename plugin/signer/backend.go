@@ -80,6 +80,12 @@ type keyEntry struct {
 	Backend  string `json:"backend"`
 	Seed     []byte `json:"seed,omitempty"`
 	Imported bool   `json:"imported"`
+
+	// For backendPKCS11: the token object, and the public key it had when the
+	// entry was created, so a swapped object is noticed.
+	PKCS11Label string `json:"pkcs11_label,omitempty"`
+	PKCS11ID    string `json:"pkcs11_id,omitempty"`
+	PublicKey   []byte `json:"public_key,omitempty"`
 }
 
 // config holds the mount's switches for operations that can lose a key, put
@@ -89,14 +95,36 @@ type config struct {
 	AllowImport      bool `json:"allow_import"`
 	AllowKeyDeletion bool `json:"allow_key_deletion"`
 	AllowForceInit   bool `json:"allow_force_init"`
+
+	// PKCS11 is the token that keys of backend pkcs11 live on.
+	PKCS11 *pkcs11Config `json:"pkcs11,omitempty"`
+}
+
+// pkcs11Config selects a PKCS#11 module and token. Lib is an alias registered
+// with BAO_PKCS11_ALIASES, not a path.
+type pkcs11Config struct {
+	Lib        string `json:"lib"`
+	TokenLabel string `json:"token_label,omitempty"`
+	Slot       *uint  `json:"slot,omitempty"`
+	PIN        string `json:"pin,omitempty"`
 }
 
 func (c *config) describe() map[string]any {
-	return map[string]any{
+	out := map[string]any{
 		"allow_import":       c.AllowImport,
 		"allow_key_deletion": c.AllowKeyDeletion,
 		"allow_force_init":   c.AllowForceInit,
 	}
+	if p := c.PKCS11; p != nil {
+		out["pkcs11_lib"] = p.Lib
+		out["pkcs11_token_label"] = p.TokenLabel
+		if p.Slot != nil {
+			out["pkcs11_slot"] = *p.Slot
+		}
+		// The PIN is never returned
+		out["pkcs11_pin_set"] = p.PIN != ""
+	}
+	return out
 }
 
 func loadConfig(ctx context.Context, s Store) (*config, error) {
@@ -132,12 +160,52 @@ func (b *Backend) writeConfig(ctx context.Context, s Storage, p Params) (map[str
 				*field = p.Bool(name)
 			}
 		}
+		if err := c.updatePKCS11(p); err != nil {
+			return err
+		}
 		return putJSON(ctx, tx, configKey, c)
 	})
 	if err != nil {
 		return nil, err
 	}
 	return c.describe(), nil
+}
+
+// updatePKCS11 applies the pkcs11_* fields present in the request. An empty
+// pkcs11_lib removes the PKCS#11 configuration.
+func (c *config) updatePKCS11(p Params) error {
+	if !p.Has("pkcs11_lib") && !p.Has("pkcs11_token_label") && !p.Has("pkcs11_slot") && !p.Has("pkcs11_pin") {
+		return nil
+	}
+	if c.PKCS11 == nil {
+		c.PKCS11 = &pkcs11Config{}
+	}
+	if p.Has("pkcs11_lib") {
+		c.PKCS11.Lib = p.String("pkcs11_lib")
+	}
+	if p.Has("pkcs11_token_label") {
+		c.PKCS11.TokenLabel = p.String("pkcs11_token_label")
+	}
+	if p.Has("pkcs11_pin") {
+		c.PKCS11.PIN = p.String("pkcs11_pin")
+	}
+	if p.Has("pkcs11_slot") {
+		switch slot := p.Int64("pkcs11_slot"); {
+		case slot < 0:
+			c.PKCS11.Slot = nil
+		default:
+			s := uint(slot)
+			c.PKCS11.Slot = &s
+		}
+	}
+	if c.PKCS11.Lib == "" {
+		c.PKCS11 = nil
+		return nil
+	}
+	if c.PKCS11.TokenLabel == "" && c.PKCS11.Slot == nil {
+		return refuse("pkcs11_lib needs pkcs11_token_label or pkcs11_slot to select a token")
+	}
+	return nil
 }
 
 // chainState is the double-sign record of one chain. Every key bound to the
@@ -175,6 +243,7 @@ type chainState struct {
 type Backend struct {
 	locks [64]sync.Mutex
 	now   func() time.Time
+	hsm   hsm
 
 	countsMu sync.Mutex
 	counts   map[[2]string]uint64 // (chain ID, result) -> sign requests
@@ -249,7 +318,7 @@ func (st *chainState) describe(chainID string) map[string]any {
 }
 
 // loadKey opens a key for use. The caller must Close the signer.
-func loadKey(ctx context.Context, s Store, name string) (*keyEntry, keySigner, error) {
+func (b *Backend) loadKey(ctx context.Context, s Store, name string) (*keyEntry, keySigner, error) {
 	raw, err := s.Get(ctx, keyPrefix+name)
 	if err != nil {
 		return nil, nil, err
@@ -264,7 +333,7 @@ func loadKey(ctx context.Context, s Store, name string) (*keyEntry, keySigner, e
 		wipe(k.Seed)
 		return nil, nil, fmt.Errorf("key %q has an unsupported storage format", name)
 	}
-	signer, err := openSigner(name, &k)
+	signer, err := b.openSigner(ctx, s, name, &k)
 	if err != nil {
 		wipe(k.Seed)
 		return nil, nil, err
@@ -299,7 +368,23 @@ func (b *Backend) writeKey(ctx context.Context, s Storage, p Params) (map[string
 	}
 
 	entry := keyEntry{Version: storageVersion, ChainID: chainID, Backend: backendStored}
-	if encoded := p.String("private_key"); encoded != "" {
+	switch backend := p.String("backend"); backend {
+	case "", backendStored:
+	case backendPKCS11:
+		if p.String("private_key") != "" {
+			return nil, refuse("a pkcs11 key is created on the token, it can't be imported here")
+		}
+		entry.Backend = backendPKCS11
+		entry.PKCS11Label, entry.PKCS11ID = p.String("pkcs11_label"), p.String("pkcs11_id")
+		if entry.PKCS11Label == "" && entry.PKCS11ID == "" {
+			return nil, refuse("a pkcs11 key needs pkcs11_label or pkcs11_id")
+		}
+	default:
+		return nil, refuse("backend must be %q or %q", backendStored, backendPKCS11)
+	}
+	if entry.Backend == backendPKCS11 {
+		// Nothing to generate: the key already exists on the token
+	} else if encoded := p.String("private_key"); encoded != "" {
 		cfg, err := loadConfig(ctx, s)
 		if err != nil {
 			return nil, err
@@ -335,12 +420,15 @@ func (b *Backend) writeKey(ctx context.Context, s Storage, p Params) (map[string
 		entry.Seed = priv.Seed()
 		wipe(priv)
 	}
-	signer, err := openSigner(name, &entry)
+	signer, err := b.openSigner(ctx, s, name, &entry)
 	if err != nil {
 		wipe(entry.Seed)
 		return nil, err
 	}
 	defer signer.Close()
+	if entry.Backend == backendPKCS11 {
+		entry.PublicKey = signer.PublicKey()
+	}
 	encoded, err := json.Marshal(&entry)
 	if err != nil {
 		return nil, err
@@ -377,7 +465,7 @@ func describeKey(name string, k *keyEntry, signer keySigner) map[string]any {
 }
 
 func (b *Backend) readKey(ctx context.Context, s Storage, p Params) (map[string]any, error) {
-	k, signer, err := loadKey(ctx, s, p.String("name"))
+	k, signer, err := b.loadKey(ctx, s, p.String("name"))
 	if err != nil {
 		return nil, err
 	}
@@ -519,7 +607,7 @@ func (b *Backend) sign(ctx context.Context, s Storage, p Params) (out map[string
 		}
 	}
 
-	key, signer, err := loadKey(ctx, s, name)
+	key, signer, err := b.loadKey(ctx, s, name)
 	if err != nil {
 		return nil, err
 	}

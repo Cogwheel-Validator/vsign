@@ -18,13 +18,22 @@ type keySigner interface {
 }
 
 // Key backends. backendStored keeps the seed in the plugin's own storage,
-// encrypted by the host's seal. Others (an HSM, for one) can be added here
-// without touching the API or the state rules.
-const backendStored = "stored"
+// encrypted by the host's seal. backendPKCS11 signs on a PKCS#11 token (an HSM,
+// or SoftHSM for testing): the private key never leaves the token.
+const (
+	backendStored = "stored"
+	backendPKCS11 = "pkcs11"
+)
 
 // openSigner takes ownership of the entry: Close also wipes entry.Seed.
-func openSigner(name string, k *keyEntry) (keySigner, error) {
+func (b *Backend) openSigner(ctx context.Context, s Store, name string, k *keyEntry) (keySigner, error) {
 	switch k.Backend {
+	case backendPKCS11:
+		cfg, err := loadConfig(ctx, s)
+		if err != nil {
+			return nil, err
+		}
+		return b.hsm.open(ctx, cfg.PKCS11, name, k)
 	case backendStored:
 		if len(k.Seed) != ed25519.SeedSize {
 			return nil, fmt.Errorf("key %q is corrupt", name)
