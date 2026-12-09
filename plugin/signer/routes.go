@@ -94,6 +94,8 @@ func (b *Backend) Routes() []Route {
 				"pkcs11_token_label": {Type: String, Description: "Label of the token to use."},
 				"pkcs11_slot":        {Type: Int64, Description: "Slot of the token to use; negative unsets it."},
 				"pkcs11_pin":         {Type: String, Description: "User PIN of the token. Never returned."},
+				"raw_bytes_unique_ids": {Type: String, Description: "Comma-separated raw-bytes request kinds " +
+					"that sign-raw may sign, e.g. compactBlock for Celestia proposers. Empty (the default) refuses all."},
 			},
 			Handlers: map[Op]Handler{OpRead: b.readConfig, OpWrite: b.writeConfig},
 		},
@@ -129,6 +131,18 @@ func (b *Backend) Routes() []Route {
 				"generation": {Type: String, Description: "If set, refuse unless the signing state has this generation."},
 			},
 			Handlers: map[Op]Handler{OpWrite: b.sign},
+		},
+		{
+			Pattern: `sign-raw/` + nameGroup,
+			Summary: "Sign a CometBFT raw-bytes request of an allowed kind (config raw_bytes_unique_ids).",
+			Fields: map[string]Field{
+				"name":      name,
+				"chain_id":  {Type: String, Description: "Chain ID of the request; must be the key's chain."},
+				"unique_id": {Type: String, Description: "Kind of request, e.g. compactBlock."},
+				"raw_bytes": {Type: String, Description: "Base64 of the raw bytes. The plugin adds the " +
+					"COMET::RAW_BYTES::SIGN envelope itself."},
+			},
+			Handlers: map[Op]Handler{OpWrite: b.signRaw},
 		},
 		{
 			Pattern:  `state/` + chainGroup,

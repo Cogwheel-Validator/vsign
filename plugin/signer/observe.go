@@ -96,6 +96,8 @@ const (
 	codeHeightJump = "height_jump"
 	codeRegression = "regression"
 	codeDoubleSign = "double_sign"
+
+	codeRawNotAllowed = "raw_not_allowed"
 )
 
 // count records the outcome of a sign request. The counters live in memory

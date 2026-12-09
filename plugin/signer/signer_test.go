@@ -670,3 +670,52 @@ func TestPKCS11ConfigAndKeyCreation(t *testing.T) {
 		t.Fatalf("config: %v", out)
 	}
 }
+
+// sign-raw signs only allowed kinds, for the key's chain, in the
+// celestia-core envelope, and never for a paused chain.
+func TestSignRaw(t *testing.T) {
+	b, s, pub := setup(t)
+	ctx := context.Background()
+	req := func(extra args) (map[string]any, error) {
+		a := args{"name": "val", "chain_id": chain, "unique_id": "compactBlock", "raw_bytes": b64([]byte("commitment"))}
+		for k, v := range extra {
+			a[k] = v
+		}
+		return b.signRaw(ctx, s, a)
+	}
+
+	_, err := req(nil)
+	mustRefuse(t, err, "raw_bytes_unique_ids")
+
+	if _, err := b.writeConfig(ctx, s, args{"raw_bytes_unique_ids": " compactBlock, ,compactBlock"}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := req(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, _ := base64.StdEncoding.DecodeString(out["signature"].(string))
+	// The bytes celestia-core's RawBytesMessageSignBytes produces for this request
+	want := append([]byte("COMET::RAW_BYTES::SIGN\x27"), "\x0a\x0bcosmoshub-4\x12\x0acommitment\x1a\x0ccompactBlock"...)
+	if !ed25519.Verify(pub, want, sig) {
+		t.Fatal("signature is not over the celestia-core raw-bytes envelope")
+	}
+
+	_, err = req(args{"unique_id": "other"})
+	mustRefuse(t, err, "not allowed")
+	_, err = req(args{"chain_id": "other-1"})
+	mustRefuse(t, err, "signs for chain")
+	_, err = req(args{"raw_bytes": ""})
+	mustRefuse(t, err, "raw_bytes is required")
+
+	if _, err := b.writeSettings(ctx, s, args{"chain_id": chain, "paused": true}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = req(nil)
+	mustRefuse(t, err, "paused")
+
+	// The envelope can never parse as a vote or proposal
+	if _, err := parseSignBytes(want); err == nil {
+		t.Fatal("a raw-bytes envelope parsed as a consensus message")
+	}
+}

@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 )
@@ -98,6 +99,10 @@ type config struct {
 
 	// PKCS11 is the token that keys of backend pkcs11 live on.
 	PKCS11 *pkcs11Config `json:"pkcs11,omitempty"`
+
+	// RawBytesUniqueIDs lists the raw-bytes request kinds sign-raw may sign,
+	// e.g. celestia-core's "compactBlock". Empty: sign-raw refuses everything.
+	RawBytesUniqueIDs []string `json:"raw_bytes_unique_ids,omitempty"`
 }
 
 // pkcs11Config selects a PKCS#11 module and token. Lib is an alias registered
@@ -111,9 +116,10 @@ type pkcs11Config struct {
 
 func (c *config) describe() map[string]any {
 	out := map[string]any{
-		"allow_import":       c.AllowImport,
-		"allow_key_deletion": c.AllowKeyDeletion,
-		"allow_force_init":   c.AllowForceInit,
+		"allow_import":         c.AllowImport,
+		"allow_key_deletion":   c.AllowKeyDeletion,
+		"allow_force_init":     c.AllowForceInit,
+		"raw_bytes_unique_ids": strings.Join(c.RawBytesUniqueIDs, ","),
 	}
 	if p := c.PKCS11; p != nil {
 		out["pkcs11_lib"] = p.Lib
@@ -159,6 +165,9 @@ func (b *Backend) writeConfig(ctx context.Context, s Storage, p Params) (map[str
 			if p.Has(name) {
 				*field = p.Bool(name)
 			}
+		}
+		if p.Has("raw_bytes_unique_ids") {
+			c.RawBytesUniqueIDs = parseUniqueIDs(p.String("raw_bytes_unique_ids"))
 		}
 		if err := c.updatePKCS11(p); err != nil {
 			return err
