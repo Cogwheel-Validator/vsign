@@ -12,3 +12,6 @@ tmkms.toml
 /bin/
 /plugin/dist/
 **/*priv_validator_state.json.lock
+
+# Local testnet runs
+/testnet/.work/
