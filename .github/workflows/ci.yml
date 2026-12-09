@@ -67,3 +67,23 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install libudev-dev
       - run: rustup component add clippy
       - run: cargo clippy --all-features
+
+  plugin:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: plugin
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: plugin/go.mod
+          cache-dependency-path: plugin/go.sum
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: go test -race ./...
+      - run: CGO_ENABLED=0 go build ./cmd/...
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install libudev-dev
+      - run: VSIGN_RUST_CLIENT=1 scripts/integration.sh openbao
+      - run: VSIGN_RUST_CLIENT=1 scripts/integration.sh vault
