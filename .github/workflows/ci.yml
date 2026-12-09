@@ -32,7 +32,7 @@ jobs:
         with:
           toolchain: ${{ matrix.toolchain }}
       - run: cargo build --no-default-features --features softsign --release
-      - run: cargo build --features=vault --release
+      - run: cargo build --features=openbao --release
 
   test:
     strategy:
@@ -85,5 +85,4 @@ jobs:
       - run: CGO_ENABLED=0 go build ./cmd/...
       - uses: dtolnay/rust-toolchain@stable
       - run: sudo apt-get update && sudo apt-get install libudev-dev
-      - run: VSIGN_RUST_CLIENT=1 scripts/integration.sh openbao
-      - run: VSIGN_RUST_CLIENT=1 scripts/integration.sh vault
+      - run: VSIGN_RUST_CLIENT=1 scripts/integration.sh
