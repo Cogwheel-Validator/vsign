@@ -2,7 +2,7 @@
 # A local testnet for one network, all in docker, to see whether vsign ever
 # double signs and how many blocks it misses.
 #
-#   testnet/run.sh <celestia|atomone> [--minutes N] [--no-chaos] [--keep] [--no-build]
+#   testnet/run.sh <celestia|atomone|simd> [--minutes N] [--no-chaos] [--keep] [--no-build]
 #
 # Three validators:
 #   node0  plain CometBFT priv_validator_key.json, 70% of the power, so the chain
@@ -23,7 +23,7 @@
 # evidence lands on chain, a validator loses its power, or the chain stops.
 set -euo pipefail
 
-usage="usage: testnet/run.sh <celestia|atomone> [--minutes N] [--no-chaos] [--keep] [--no-build]"
+usage="usage: testnet/run.sh <celestia|atomone|simd> [--minutes N] [--no-chaos] [--keep] [--no-build]"
 network="${1:?$usage}"
 shift
 minutes=30 chaos=1 keep=0 build=1
