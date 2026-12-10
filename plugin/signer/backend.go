@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 )
 
 // Store is the key/value storage the host gives the plugin. Get returns nil
@@ -76,11 +78,15 @@ var (
 )
 
 type keyEntry struct {
-	Version  int    `json:"version"`
-	ChainID  string `json:"chain_id"`
-	Backend  string `json:"backend"`
+	Version int    `json:"version"`
+	ChainID string `json:"chain_id"`
+	Backend string `json:"backend"`
+	// Seed is the stored private key: a 32-byte seed, or for an imported ML-DSA-65
+	// key the 4032-byte packed private key of a priv_validator_key.json.
 	Seed     []byte `json:"seed,omitempty"`
 	Imported bool   `json:"imported"`
+	// KeyType is ed25519 (the default, also when empty) or mldsa65.
+	KeyType string `json:"key_type,omitempty"`
 
 	// For backendPKCS11: the token object, and the public key it had when the
 	// entry was created, so a swapped object is noticed.
@@ -377,6 +383,13 @@ func (b *Backend) writeKey(ctx context.Context, s Storage, p Params) (map[string
 	}
 
 	entry := keyEntry{Version: storageVersion, ChainID: chainID, Backend: backendStored}
+	switch keyType := p.String("type"); keyType {
+	case "", keyTypeEd25519:
+	case keyTypeMLDSA65:
+		entry.KeyType = keyTypeMLDSA65
+	default:
+		return nil, refuse("type must be %q or %q", keyTypeEd25519, keyTypeMLDSA65)
+	}
 	switch backend := p.String("backend"); backend {
 	case "", backendStored:
 	case backendPKCS11:
@@ -406,21 +419,35 @@ func (b *Backend) writeKey(ctx context.Context, s Storage, p Params) (map[string
 			return nil, refuse("private_key is not valid base64")
 		}
 		defer wipe(raw)
-		switch len(raw) {
-		case ed25519.SeedSize:
-		case ed25519.PrivateKeySize:
-			// The priv_validator_key.json layout: seed followed by public key.
-			derived := ed25519.NewKeyFromSeed(raw[:ed25519.SeedSize])
-			match := bytes.Equal(derived, raw)
-			wipe(derived)
-			if !match {
-				return nil, refuse("private_key is 64 bytes but its second half is not the public key of the first")
+		if entry.KeyType == keyTypeMLDSA65 {
+			// A seed, or the packed private key a priv_validator_key.json holds
+			if len(raw) != mldsa65.SeedSize && len(raw) != mldsa65.PrivateKeySize {
+				return nil, refuse("an mldsa65 private_key must be a 32-byte seed or the %d-byte "+
+					"priv_validator_key.json value", mldsa65.PrivateKeySize)
 			}
-		default:
-			return nil, refuse("private_key must be a 32-byte seed or the 64-byte priv_validator_key.json value")
+			entry.Seed = append([]byte(nil), raw...)
+		} else {
+			switch len(raw) {
+			case ed25519.SeedSize:
+			case ed25519.PrivateKeySize:
+				// The priv_validator_key.json layout: seed followed by public key.
+				derived := ed25519.NewKeyFromSeed(raw[:ed25519.SeedSize])
+				match := bytes.Equal(derived, raw)
+				wipe(derived)
+				if !match {
+					return nil, refuse("private_key is 64 bytes but its second half is not the public key of the first")
+				}
+			default:
+				return nil, refuse("private_key must be a 32-byte seed or the 64-byte priv_validator_key.json value")
+			}
+			entry.Seed = append([]byte(nil), raw[:ed25519.SeedSize]...)
 		}
-		entry.Seed = append([]byte(nil), raw[:ed25519.SeedSize]...)
 		entry.Imported = true
+	} else if entry.KeyType == keyTypeMLDSA65 {
+		entry.Seed = make([]byte, mldsa65.SeedSize)
+		if _, err := rand.Read(entry.Seed); err != nil {
+			return nil, err
+		}
 	} else {
 		_, priv, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
@@ -466,7 +493,7 @@ func describeKey(name string, k *keyEntry, signer keySigner) map[string]any {
 	return map[string]any{
 		"name":       name,
 		"chain_id":   k.ChainID,
-		"type":       "ed25519",
+		"type":       k.keyType(),
 		"backend":    k.Backend,
 		"public_key": base64.StdEncoding.EncodeToString(signer.PublicKey()),
 		"imported":   k.Imported,

@@ -113,6 +113,8 @@ func (b *Backend) Routes() []Route {
 				"private_key": {Type: String, Description: "Import this key instead of generating one (needs " +
 					"config allow_import): base64 of the " +
 					"32-byte seed, or the 64-byte priv_key.value of a priv_validator_key.json."},
+				"type": {Type: String, Description: "ed25519 (default) or mldsa65 (ML-DSA-65, CometBFT 0.39 " +
+					"and later). An imported mldsa65 key is the 32-byte seed or the 4032-byte packed key."},
 				"backend": {Type: String, Description: "stored (default): the key is kept in the plugin's " +
 					"storage. pkcs11: use an existing Ed25519 key on the configured PKCS#11 token."},
 				"pkcs11_label": {Type: String, Description: "For backend pkcs11: CKA_LABEL of the key on the token."},

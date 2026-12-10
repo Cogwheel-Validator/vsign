@@ -3,6 +3,7 @@ module github.com/Cogwheel-Validator/vsign/plugin
 go 1.27.3
 
 require (
+	github.com/cloudflare/circl v1.6.5
 	github.com/openbao/go-kms-wrapping/kms/pkcs11/v2 v2.3.0
 	github.com/openbao/go-kms-wrapping/v2 v2.9.0
 	github.com/openbao/openbao/sdk/v2 v2.7.1

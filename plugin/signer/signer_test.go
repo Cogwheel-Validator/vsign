@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"strings"
 	"sync"
 	"testing"
@@ -718,4 +719,82 @@ func TestSignRaw(t *testing.T) {
 	if _, err := parseSignBytes(want); err == nil {
 		t.Fatal("a raw-bytes envelope parsed as a consensus message")
 	}
+}
+
+// ML-DSA-65 keys sign through the same double-sign rules, deterministically
+// (as CometBFT does), and can be imported from a seed or the packed key of a
+// priv_validator_key.json.
+func TestMLDSA65Keys(t *testing.T) {
+	b, s, ctx := New(), newMem(), context.Background()
+	key, err := b.writeKey(ctx, s, args{"name": "val", "chain_id": chain, "type": "mldsa65"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key["type"] != "mldsa65" {
+		t.Fatalf("key: %v", key)
+	}
+	pubBytes, _ := base64.StdEncoding.DecodeString(key["public_key"].(string))
+	if len(pubBytes) != mldsa65.PublicKeySize {
+		t.Fatalf("public key has %d bytes", len(pubBytes))
+	}
+	var pub mldsa65.PublicKey
+	if err := pub.UnmarshalBinary(pubBytes); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.initState(ctx, s, args{"chain_id": chain, "min_height": int64(100)}); err != nil {
+		t.Fatal(err)
+	}
+
+	msg := vec(t, "precommit")
+	out, err := sign(b, s, msg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, _ := base64.StdEncoding.DecodeString(out["signature"].(string))
+	if !mldsa65.Verify(&pub, msg, nil, sig) {
+		t.Fatal("signature does not verify with an empty context")
+	}
+	again, err := sign(b, s, msg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again["signature"] != out["signature"] || again["reused"] != true {
+		t.Fatal("a repeat did not return the same deterministic signature")
+	}
+
+	// The double-sign rules don't care about the key type
+	other, _ := hex.DecodeString(strings.ReplaceAll(vectors["precommit"], strings.Repeat("ab", 32), strings.Repeat("ee", 32)))
+	_, err = sign(b, s, other, nil)
+	mustRefuse(t, err, "double sign refused")
+
+	// Import: a seed, and the 4032-byte packed form CometBFT stores
+	if _, err := b.writeConfig(ctx, s, args{"allow_import": true}); err != nil {
+		t.Fatal(err)
+	}
+	var seed [mldsa65.SeedSize]byte
+	seed[0] = 9
+	wantPub, sk := mldsa65.NewKeyFromSeed(&seed)
+	packed, _ := sk.MarshalBinary()
+	wantBytes, _ := wantPub.MarshalBinary()
+	for name, raw := range map[string][]byte{"from-seed": seed[:], "from-packed": packed} {
+		imported, err := b.writeKey(ctx, s, args{"name": name, "chain_id": chain, "type": "mldsa65",
+			"private_key": b64(raw)})
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		if imported["public_key"] != b64(wantBytes) {
+			t.Fatalf("%s: wrong public key", name)
+		}
+	}
+	_, err = b.writeKey(ctx, s, args{"name": "short", "chain_id": chain, "type": "mldsa65",
+		"private_key": b64(make([]byte, 64))})
+	mustRefuse(t, err, "4032-byte")
+
+	_, err = b.writeKey(ctx, s, args{"name": "hsm", "chain_id": chain, "type": "mldsa65",
+		"backend": "pkcs11", "pkcs11_label": "k"})
+	if err == nil {
+		t.Fatal("an mldsa65 key was accepted on the pkcs11 backend")
+	}
+	_, err = b.writeKey(ctx, s, args{"name": "bad", "chain_id": chain, "type": "rsa"})
+	mustRefuse(t, err, "type must be")
 }

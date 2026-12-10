@@ -98,7 +98,7 @@ type hsmKey struct {
 	pub ed25519.PublicKey
 }
 
-func (k *hsmKey) PublicKey() ed25519.PublicKey { return append(ed25519.PublicKey(nil), k.pub...) }
+func (k *hsmKey) PublicKey() []byte { return append([]byte(nil), k.pub...) }
 
 func (k *hsmKey) Sign(ctx context.Context, msg []byte) ([]byte, error) {
 	// Pure Ed25519: no prehash, no context
