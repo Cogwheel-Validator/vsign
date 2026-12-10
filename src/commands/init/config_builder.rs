@@ -67,14 +67,10 @@ impl ConfigBuilder {
         }
     }
 
-    /// Add `[[provider]]` configuration (customized for enabled signing providers)
+    /// Add `[[providers]]` configuration
     fn add_provider_config(&mut self) {
         self.add_section_comment("Signing Provider Configuration");
 
-        #[cfg(feature = "softsign")]
-        self.add_softsign_provider_config();
-
-        #[cfg(feature = "openbao")]
         self.add_openbao_provider_config();
     }
 
@@ -84,15 +80,7 @@ impl ConfigBuilder {
         self.add_template_with_chain_id(include_str!("templates/validator.toml"));
     }
 
-    /// Add `[[provider.softsign]]` configuration
-    #[cfg(feature = "softsign")]
-    fn add_softsign_provider_config(&mut self) {
-        self.add_str("### Software-based Signer Configuration\n\n");
-        self.add_template_with_chain_id(include_str!("templates/keyring/softsign_consensus.toml"));
-    }
-
     /// Add `[[providers.openbao]]` configuration
-    #[cfg(feature = "openbao")]
     fn add_openbao_provider_config(&mut self) {
         self.add_str("### OpenBao Signer Plugin Configuration\n\n");
         self.add_template_with_chain_id(include_str!("templates/keyring/openbao.toml"));

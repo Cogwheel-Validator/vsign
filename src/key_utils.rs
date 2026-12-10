@@ -1,11 +1,7 @@
 //! Utilities
 
-use crate::{
-    error::{Error, ErrorKind::*},
-    keyring::ed25519,
-};
+use crate::error::{Error, ErrorKind::*};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use k256::ecdsa;
 use rand_core::{OsRng, RngCore};
 use std::{
     fs::{self, OpenOptions},
@@ -49,42 +45,26 @@ pub fn load_base64_secret(path: impl AsRef<Path>) -> Result<Zeroizing<Vec<u8>>, 
     Ok(data)
 }
 
-/// Load a Base64-encoded Ed25519 secret key
+/// Load the Ed25519 identity key of the Secret Connection: a base64 32-byte seed, or the
+/// 64-byte `seed || public key` layout of `priv_validator_key.json`
 pub fn load_identity_key(path: impl AsRef<Path>) -> Result<ed25519_dalek::SigningKey, Error> {
     let key_bytes = load_base64_secret(path)?;
 
-    let signing_key = ed25519::SigningKey::try_from(key_bytes.as_slice())
-        .map_err(|e| format_err!(InvalidKey, "invalid Ed25519 key: {}", e))?;
+    let seed: &[u8; 32] = key_bytes
+        .get(..32)
+        .and_then(|seed| seed.try_into().ok())
+        .ok_or_else(|| format_err!(InvalidKey, "Ed25519 identity key must be a 32-byte seed"))?;
+    let key = ed25519_dalek::SigningKey::from_bytes(seed);
 
-    let seed = signing_key.as_bytes().ok_or_else(|| {
-        format_err!(
+    match key_bytes.len() {
+        32 => Ok(key),
+        64 if key.verifying_key().as_bytes() == &key_bytes[32..] => Ok(key),
+        len => fail!(
             InvalidKey,
-            "Ed25519 identity key must be provided as a 32-byte seed"
-        )
-    })?;
-
-    Ok(ed25519_dalek::SigningKey::from_bytes(seed))
-}
-
-/// Load a Base64-encoded Ed25519 secret key
-pub fn load_signing_key(path: impl AsRef<Path>) -> Result<ed25519::SigningKey, Error> {
-    let key_bytes = load_base64_secret(path)?;
-
-    ed25519::SigningKey::try_from(key_bytes.as_slice())
-}
-
-/// Load a Base64-encoded Secp256k1 secret key
-pub fn load_base64_secp256k1_key(
-    path: impl AsRef<Path>,
-) -> Result<(ecdsa::SigningKey, ecdsa::VerifyingKey), Error> {
-    let key_bytes = load_base64_secret(path)?;
-
-    let signing = ecdsa::SigningKey::try_from(key_bytes.as_slice())
-        .map_err(|e| format_err!(InvalidKey, "invalid ECDSA key: {}", e))?;
-
-    let verifying = ecdsa::VerifyingKey::from(&signing);
-
-    Ok((signing, verifying))
+            "Ed25519 identity key must be a 32-byte seed or `seed || public key`, got {} bytes",
+            len
+        ),
+    }
 }
 
 /// Store Base64-encoded secret data in a new file at the given path.
@@ -113,7 +93,7 @@ pub fn write_base64_secret(path: impl AsRef<Path>, data: &[u8]) -> Result<(), Er
 
 /// Generate a Secret Connection key at the given path
 pub fn generate_key(path: impl AsRef<Path>) -> Result<(), Error> {
-    let mut secret_key = Zeroizing::new([0u8; ed25519::SigningKey::BYTE_SIZE]);
+    let mut secret_key = Zeroizing::new([0u8; ed25519_dalek::SECRET_KEY_LENGTH]);
     OsRng.fill_bytes(&mut *secret_key);
     write_base64_secret(path, &*secret_key)
 }
@@ -134,6 +114,28 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
         let err = load_base64_secret(&path).err().unwrap();
         assert!(err.to_string().contains("chmod 600"), "{err}");
+    }
+
+    #[test]
+    fn identity_keys_are_seeds_or_seed_and_public_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = [9u8; 32];
+        let expected = ed25519_dalek::SigningKey::from_bytes(&seed);
+
+        let path = dir.path().join("seed");
+        write_base64_secret(&path, &seed).unwrap();
+        assert_eq!(load_identity_key(&path).unwrap().to_bytes(), seed);
+
+        let mut keypair = seed.to_vec();
+        keypair.extend_from_slice(expected.verifying_key().as_bytes());
+        let path = dir.path().join("keypair");
+        write_base64_secret(&path, &keypair).unwrap();
+        assert_eq!(load_identity_key(&path).unwrap().to_bytes(), seed);
+
+        keypair[40] ^= 1;
+        let path = dir.path().join("bad");
+        write_base64_secret(&path, &keypair).unwrap();
+        assert!(load_identity_key(&path).is_err());
     }
 
     #[test]

@@ -1,16 +1,12 @@
-//! Ed25519 signing keys
+//! Ed25519 consensus signers
 
-mod signing_key;
-mod verifying_key;
-
-pub use self::{signing_key::SigningKey, verifying_key::VerifyingKey};
 pub use ed25519::Signature;
 
-use crate::proto::privval::celestia::SignRawBytesRequest;
 use crate::{
     chain::state::SignerMark,
     error::{Error, ErrorKind::*},
     keyring::SigningProvider,
+    proto::privval::celestia::SignRawBytesRequest,
 };
 use cometbft::CometbftKey;
 use prost::Message;
@@ -42,14 +38,14 @@ pub struct ConsensusSignature {
     /// Signature of the vote extension, if one was given
     pub extension_signature: Option<Signature>,
 
-    /// State of the signer after this signature, for signers that track it
+    /// State of the signer after this signature
     pub signer_mark: Option<SignerMark>,
 }
 
 /// A signer that takes whole consensus messages, and decides itself whether to sign them.
 ///
-/// It gets the vote or proposal and its vote extension in one call, and can't be used to sign
-/// anything else.
+/// It gets the vote or proposal and its vote extension in one call. There is no way to make
+/// it sign arbitrary bytes.
 pub trait ConsensusSigner: Send + Sync {
     /// Sign the canonical bytes of a vote or proposal, and of its vote extension if any
     fn sign_consensus(
@@ -60,39 +56,15 @@ pub trait ConsensusSigner: Send + Sync {
 
     /// Sign a raw-bytes request (e.g. celestia-core's compact block). The signer builds the
     /// domain-separated sign bytes itself.
-    fn sign_raw_bytes(&self, _req: &SignRawBytesRequest) -> Result<Signature, signature::Error> {
-        Err(signature::Error::from_source(
-            "this signer does not sign raw bytes",
-        ))
-    }
+    fn sign_raw_bytes(&self, req: &SignRawBytesRequest) -> Result<Signature, signature::Error>;
 }
 
-/// Stands in for the plain signer of a key that only signs consensus messages
-struct ConsensusOnly;
-
-impl signature::Signer<Signature> for ConsensusOnly {
-    fn try_sign(&self, _msg: &[u8]) -> Result<Signature, signature::Error> {
-        Err(signature::Error::from_source(
-            "this key only signs votes and proposals",
-        ))
-    }
-}
-
-/// Ed25519 signer
+/// A consensus key and the signer that holds it
 #[derive(Clone)]
-#[allow(clippy::redundant_allocation)]
 pub struct Signer {
-    /// Provider for this signer
     provider: SigningProvider,
-
-    /// Tendermint public key
     public_key: CometbftKey,
-
-    /// Signer trait object
-    signer: Arc<Box<dyn signature::Signer<Signature> + Send + Sync>>,
-
-    /// Set for signers that take whole consensus messages
-    consensus_signer: Option<Arc<dyn ConsensusSigner>>,
+    signer: Arc<dyn ConsensusSigner>,
 }
 
 impl Signer {
@@ -100,31 +72,16 @@ impl Signer {
     pub fn new(
         provider: SigningProvider,
         public_key: CometbftKey,
-        signer: Box<dyn signature::Signer<Signature> + Send + Sync>,
-    ) -> Self {
-        Self {
-            provider,
-            public_key,
-            signer: Arc::new(signer),
-            consensus_signer: None,
-        }
-    }
-
-    /// Create a signer that only signs consensus messages
-    pub fn new_consensus_only(
-        provider: SigningProvider,
-        public_key: CometbftKey,
         signer: Arc<dyn ConsensusSigner>,
     ) -> Self {
         Self {
             provider,
             public_key,
-            signer: Arc::new(Box::new(ConsensusOnly)),
-            consensus_signer: Some(signer),
+            signer,
         }
     }
 
-    /// Get the Tendermint public key for this signer
+    /// Get the CometBFT public key for this signer
     pub fn public_key(&self) -> CometbftKey {
         self.public_key
     }
@@ -134,42 +91,23 @@ impl Signer {
         self.provider
     }
 
-    /// Sign the given message using this signer
-    pub fn sign(&self, msg: &[u8]) -> Result<Signature, Error> {
-        Ok(self
-            .signer
-            .try_sign(msg)
-            .map_err(|e| format_err!(SigningError, "{}", e))?)
-    }
-
     /// Sign the canonical bytes of a vote or proposal, and of its vote extension if any
     pub fn sign_consensus(
         &self,
         msg: &[u8],
         extension: Option<&[u8]>,
     ) -> Result<ConsensusSignature, Error> {
-        if let Some(signer) = &self.consensus_signer {
-            return Ok(signer
-                .sign_consensus(msg, extension)
-                .map_err(|e| format_err!(SigningError, "{}", e))?);
-        }
-
-        Ok(ConsensusSignature {
-            signature: self.sign(msg)?,
-            signed_bytes: None,
-            extension_signature: extension.map(|ext| self.sign(ext)).transpose()?,
-            signer_mark: None,
-        })
+        Ok(self
+            .signer
+            .sign_consensus(msg, extension)
+            .map_err(|e| format_err!(SigningError, "{}", e))?)
     }
 
     /// Sign a raw-bytes request, over [`raw_bytes_sign_bytes`]
     pub fn sign_raw_bytes(&self, req: &SignRawBytesRequest) -> Result<Signature, Error> {
-        if let Some(signer) = &self.consensus_signer {
-            return Ok(signer
-                .sign_raw_bytes(req)
-                .map_err(|e| format_err!(SigningError, "{}", e))?);
-        }
-
-        self.sign(&raw_bytes_sign_bytes(req))
+        Ok(self
+            .signer
+            .sign_raw_bytes(req)
+            .map_err(|e| format_err!(SigningError, "{}", e))?)
     }
 }

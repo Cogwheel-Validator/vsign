@@ -1,4 +1,4 @@
-//! Chain-specific key configuration
+//! How a chain's consensus key is shown (logs and `init` output)
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use cometbft::CometbftKey;
@@ -7,20 +7,16 @@ use serde::{Deserialize, Serialize};
 /// Protobuf [`Any`] type URL for Ed25519 public keys
 const ED25519_TYPE_URL: &str = "/cosmos.crypto.ed25519.PubKey";
 
-/// Protobuf [`Any`] type URL for secp256k1 public keys
-const SECP256K1_TYPE_URL: &str = "/cosmos.crypto.secp256k1.PubKey";
-
 /// Options for how keys for this chain are represented
+///
+/// Older configurations also set `account_key_prefix` for `bech32`; it is ignored.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "type")]
 pub enum Format {
-    /// Use the Bech32 serialization format with the given key prefixes
+    /// Bech32 with the given prefix
     #[serde(rename = "bech32")]
     Bech32 {
-        /// Prefix to use for Account keys
-        account_key_prefix: String,
-
-        /// Prefix to use for Consensus keys
+        /// Prefix to use for consensus keys
         consensus_key_prefix: String,
     },
 
@@ -34,35 +30,22 @@ pub enum Format {
 }
 
 impl Format {
-    /// Serialize a `CometbftKey` according to chain-specific rules
+    /// Serialize a public key according to chain-specific rules
     pub fn serialize(&self, public_key: CometbftKey) -> String {
+        let pk = match public_key {
+            CometbftKey::AccountKey(pk) | CometbftKey::ConsensusKey(pk) => pk,
+        };
+
         match self {
             Format::Bech32 {
-                account_key_prefix,
                 consensus_key_prefix,
-            } => match public_key {
-                CometbftKey::AccountKey(pk) => {
-                    let hrp = bech32::Hrp::parse(account_key_prefix)
-                        .expect("invalid bech32 account key prefix");
-                    bech32::encode::<bech32::Bech32>(
-                        hrp,
-                        cometbft::account::Id::from(pk).as_bytes(),
-                    )
-                    .expect("bech32 encoding error")
-                }
-                CometbftKey::ConsensusKey(pk) => pk.to_bech32(consensus_key_prefix),
-            },
-            Format::CosmosJson => {
-                let pk = match public_key {
-                    CometbftKey::AccountKey(pk) => PublicKeyJson::from(&pk),
-                    CometbftKey::ConsensusKey(pk) => PublicKeyJson::from(&pk),
-                };
-                serde_json::to_string(&pk).expect("JSON serialization error")
-            }
-            Format::Hex => match public_key {
-                CometbftKey::AccountKey(pk) => pk.to_hex(),
-                CometbftKey::ConsensusKey(pk) => pk.to_hex(),
-            },
+            } => pk.to_bech32(consensus_key_prefix),
+            Format::CosmosJson => serde_json::to_string(&PublicKeyJson {
+                type_url: ED25519_TYPE_URL.to_owned(),
+                key: BASE64.encode(pk.to_bytes()),
+            })
+            .expect("JSON serialization error"),
+            Format::Hex => pk.to_hex(),
         }
     }
 }
@@ -80,41 +63,26 @@ struct PublicKeyJson {
     key: String,
 }
 
-impl From<&cometbft::PublicKey> for PublicKeyJson {
-    fn from(public_key: &cometbft::PublicKey) -> PublicKeyJson {
-        let type_url = match public_key {
-            cometbft::PublicKey::Ed25519(_) => ED25519_TYPE_URL,
-            cometbft::PublicKey::Secp256k1(_) => SECP256K1_TYPE_URL,
-            // `cometbft::PublicKey` is `non_exhaustive`
-            _ => unreachable!("unknown pubic key type"),
-        }
-        .to_owned();
-
-        let key = BASE64.encode(public_key.to_bytes());
-        PublicKeyJson { type_url, key }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn key() -> CometbftKey {
+        CometbftKey::ConsensusKey(cometbft::PublicKey::from_raw_ed25519(&[0x42; 32]).unwrap())
+    }
+
     #[test]
-    fn bech32_account_keys_round_trip() {
-        let signing = k256::ecdsa::SigningKey::from_slice(&[0x42; 32]).unwrap();
-        let public_key =
-            cometbft::PublicKey::from_raw_secp256k1(&signing.verifying_key().to_sec1_bytes())
-                .unwrap();
-        let format = Format::Bech32 {
-            account_key_prefix: "cosmos".to_owned(),
-            consensus_key_prefix: "cosmosvalconspub".to_owned(),
-        };
+    fn formats_consensus_keys() {
+        let format: Format = toml::from_str(
+            r#"type = "bech32"
+               account_key_prefix = "cosmospub"
+               consensus_key_prefix = "cosmosvalconspub""#,
+        )
+        .unwrap();
+        assert!(format.serialize(key()).starts_with("cosmosvalconspub1"));
 
-        let encoded = format.serialize(CometbftKey::AccountKey(public_key));
-        let (hrp, data) = bech32::decode(&encoded).unwrap();
-
-        assert!(encoded.starts_with("cosmos1"), "{encoded}");
-        assert_eq!(hrp.as_str(), "cosmos");
-        assert_eq!(data, cometbft::account::Id::from(public_key).as_bytes());
+        let json = Format::CosmosJson.serialize(key());
+        assert!(json.contains(ED25519_TYPE_URL) && json.contains(&BASE64.encode([0x42; 32])));
+        assert_eq!(Format::Hex.serialize(key()).len(), 64);
     }
 }

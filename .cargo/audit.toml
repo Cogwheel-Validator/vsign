@@ -10,7 +10,4 @@ ignore = [
     # That backend is compiled only by a nightly rustc (`#[cfg(nightly)]` in curve25519-dalek
     # 4.1.3); vsign is built with stable Rust. Pinned by ed25519-dalek 2 / cometbft-p2p.
     "RUSTSEC-2026-0620",
-    # crypto-bigint 0.5: timing variability. Pulled in by k256 (pinned by iq-cometbft) for
-    # secp256k1 account keys; consensus signing uses Ed25519 and never touches it.
-    "RUSTSEC-2026-0387",
 ]

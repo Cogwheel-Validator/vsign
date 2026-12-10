@@ -7,7 +7,7 @@ COPY src src
 COPY tests tests
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked --features openbao,softsign \
+    cargo build --release --locked \
  && install -m 755 target/release/vsignd /vsignd
 
 FROM alpine:3.22

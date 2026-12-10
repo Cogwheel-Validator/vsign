@@ -17,24 +17,6 @@ pub static REGISTRY: LazyLock<GlobalRegistry> = LazyLock::new(GlobalRegistry::de
 pub struct Registry(Map<Id, Chain>);
 
 impl Registry {
-    /// Add an account key to a keyring for a chain stored in the registry
-    pub fn add_account_key(
-        &mut self,
-        chain_id: &Id,
-        signer: keyring::ecdsa::Signer,
-    ) -> Result<(), Error> {
-        let chain = self.0.get_mut(chain_id).ok_or_else(|| {
-            format_err!(
-                InvalidKey,
-                "can't add ECDSA signer {} to unregistered chain: {}",
-                signer.provider(),
-                chain_id
-            )
-        })?;
-
-        chain.keyring.add_ecdsa(signer)
-    }
-
     /// Add a consensus key to a keyring for a chain stored in the registry
     pub fn add_consensus_key(
         &mut self,

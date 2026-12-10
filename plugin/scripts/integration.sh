@@ -310,7 +310,7 @@ if [[ -n "${VSIGN_RUST_CLIENT:-}" ]]; then
   (umask 077 && printf '%s' "$token" > "$work/token")
   (cd .. && VSIGN_SIGNER_ADDR="$addr" VSIGN_SIGNER_TOKEN_FILE="$work/token" VSIGN_SIGNER_KEY=rust \
     VSIGN_SIGNER_CHAIN=rust-test-1 \
-    cargo test --quiet --features openbao --lib -- --ignored live_signer_plugin > "$work/rust.log" 2>&1) \
+    cargo test --quiet --lib -- --ignored live_signer_plugin > "$work/rust.log" 2>&1) \
     || fail "Rust client test failed:
 $(tail -30 "$work/rust.log")"
   [[ "$(cli read -format=json signer/state/rust-test-1 | jq -r '.data | "\(.seq) \(.height) \(.step)"')" == "4 11 prevote" ]] \
@@ -319,10 +319,10 @@ $(tail -30 "$work/rust.log")"
   echo "== vsignd binary, 'signer adopt' and a validator connection against the plugin"
   cli write signer/keys/rust2 chain_id=rust-test-2 > /dev/null
   cli write signer/init/rust-test-2 min_height=1 > /dev/null
-  (cd .. && cargo build --quiet --features openbao,softsign > "$work/rust.log" 2>&1 \
+  (cd .. && cargo build --quiet > "$work/rust.log" 2>&1 \
     && VSIGN_SIGNER_ADDR="$addr" VSIGN_SIGNER_TOKEN_FILE="$work/token" VSIGN_SIGNER_KEY=rust2 \
       VSIGN_SIGNER_CHAIN=rust-test-2 \
-      cargo test --quiet --features openbao,softsign --test integration -- --ignored live_signer_plugin >> "$work/rust.log" 2>&1) \
+      cargo test --quiet --test integration -- --ignored live_signer_plugin >> "$work/rust.log" 2>&1) \
     || fail "vsignd end-to-end test failed:
 $(tail -40 "$work/rust.log")"
   entry="$(cli read -format=json signer/history/rust-test-2 | jq -c '.data.entries')"

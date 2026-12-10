@@ -3,12 +3,6 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs, rust_2018_idioms, unused_qualifications)]
 
-#[cfg(not(any(feature = "softsign", feature = "openbao")))]
-compile_error!(
-    "please enable one of the following backends with cargo's --features argument: \
-     softsign or openbao (e.g. --features=openbao)"
-);
-
 #[macro_use]
 mod macros;
 

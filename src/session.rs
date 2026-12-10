@@ -179,8 +179,6 @@ impl Session {
             return Ok(Response::error(msg, remote_err));
         }
 
-        // TODO(tarcieri): support for non-default public keys
-        let public_key = None;
         let chain_id = self.config.chain_id.clone();
         let canonical_msg = msg.canonical_bytes(chain_id.clone())?;
 
@@ -192,10 +190,9 @@ impl Session {
         };
 
         let started_at = Instant::now();
-        let signed =
-            chain
-                .keyring
-                .sign_consensus(public_key, &canonical_msg, extension_msg.as_deref())?;
+        let signed = chain
+            .keyring
+            .sign_consensus(&canonical_msg, extension_msg.as_deref())?;
 
         if let Some(mark) = signed.signer_mark {
             chain.state.lock().unwrap().set_signer_mark(mark)?;
@@ -266,7 +263,12 @@ impl Session {
             started_at.elapsed().as_millis(),
         );
 
-        Ok(Response::SignedRawBytes(sig.into()))
+        Ok(Response::SignedRawBytes(
+            proto::privval::celestia::SignedRawBytesResponse {
+                signature: sig.to_vec(),
+                error: None,
+            },
+        ))
     }
 
     /// If a max block height is configured, ensure the block we're signing

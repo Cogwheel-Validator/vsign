@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo check --all-features
+      - run: cargo check --all-targets
 
   build:
     strategy:
@@ -30,8 +30,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ matrix.toolchain }}
-      - run: cargo build --no-default-features --features softsign --release
-      - run: cargo build --no-default-features --features openbao --release
+      - run: cargo build --release
 
   test:
     strategy:
@@ -45,7 +44,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ matrix.toolchain }}
-      - run: cargo test --all-features -- --test-threads 1
+      - run: cargo test -- --test-threads 1
 
   rustfmt:
     runs-on: ubuntu-latest
@@ -63,7 +62,7 @@ jobs:
         with:
           toolchain: 1.100 # pinned to prevent breakages when clippy updates
       - run: rustup component add clippy
-      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo clippy --all-targets -- -D warnings
 
   plugin:
     runs-on: ubuntu-latest

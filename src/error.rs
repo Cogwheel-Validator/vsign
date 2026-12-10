@@ -92,7 +92,6 @@ pub enum ErrorKind {
     VerificationError,
 
     /// OpenBao related error
-    #[cfg(feature = "openbao")]
     #[error("OpenBao error")]
     OpenBaoError,
 

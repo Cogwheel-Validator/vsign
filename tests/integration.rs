@@ -1,4 +1,5 @@
-//! KMS integration test
+//! KMS integration tests: the vsignd binary against a validator connection (TCP with a Secret
+//! Connection, and a Unix socket), signing through a mock of the OpenBao signer plugin.
 
 use chrono::{DateTime, Utc};
 use cometbft_p2p::{self as p2p, IdentitySecret, PublicKey, ReadMsg, SecretConnection, WriteMsg};
@@ -12,7 +13,7 @@ use std::{
 };
 use tempfile::{NamedTempFile, TempDir};
 use vsign::{
-    config::provider::KeyType,
+    chain::state::SignerMark,
     connection::Connection,
     connection::unix::UnixConnection,
     keyring::ed25519,
@@ -23,13 +24,18 @@ use vsign::{
 /// Integration tests for the KMS command-line interface
 mod cli;
 
+/// Stand-in for OpenBao with the signer plugin
+#[path = "support/mock_bao.rs"]
+mod mock_bao;
+
 /// Path to the KMS executable
 const KMS_EXE_PATH: &str = "target/debug/vsignd";
 
-/// Path to the example validator signing key
+/// The validator's consensus key, held by the mock plugin
 const SIGNING_ED25519_KEY_PATH: &str = "tests/support/signing_ed25519.key";
-const SIGNING_SECP256K1_KEY_PATH: &str = "tests/support/signing_secp256k1.key";
 const SECRET_CONNECTION_KEY_PATH: &str = "tests/support/secret_connection.key";
+
+const CHAIN_ID: &str = "test_chain_id";
 
 /// A private copy (mode 0600) of a key in `tests/support`: vsign refuses key files that other
 /// users can read, and git does not keep file modes.
@@ -48,11 +54,6 @@ fn private_key_copy(path: &str) -> String {
         std::fs::rename(&tmp, &copy).unwrap();
     }
     copy.display().to_string()
-}
-
-/// Start the signing history of the test chain
-fn create_state_file(path: &std::path::Path) {
-    drop(vsign::chain::State::create(path, &"test_chain_id".parse().unwrap(), 0).unwrap());
 }
 
 enum KmsSocket {
@@ -92,7 +93,7 @@ impl WriteMsg<proto::privval::Message> for KmsConnection {
     }
 }
 
-/// Receives incoming KMS connection then sends commands
+/// A vsignd process with its own mock plugin and state, connected to the test
 struct KmsProcess {
     /// KMS child process
     process: Child,
@@ -100,127 +101,45 @@ struct KmsProcess {
     /// A socket to KMS process
     socket: KmsSocket,
 
-    /// Directory holding this process's own state file (and its lock), removed on drop
-    _state_dir: TempDir,
+    /// The config file, state file and socket, removed on drop
+    _dirs: Vec<TempDir>,
 }
 
 impl KmsProcess {
     /// Spawn the KMS process and wait for an incoming TCP connection
-    pub fn create_tcp(key_type: &KeyType) -> Self {
-        // Generate a random port and a config file
+    pub fn create_tcp() -> Self {
         let port: u16 = rand::thread_rng().gen_range(60000..=65535);
-        let state_dir = TempDir::new().unwrap();
-        let config = KmsProcess::create_tcp_config(port, key_type, &state_dir);
+        let peer_id = PublicKey::from(test_ed25519_identity_keypair().verifying_key()).peer_id();
+        let listener = TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
 
-        // Listen on a random port
-        let listener = TcpListener::bind(format!("{}:{}", "127.0.0.1", port)).unwrap();
-
-        let args = &["start", "-c", config.path().to_str().unwrap()];
-        let process = Command::new(KMS_EXE_PATH).args(args).spawn().unwrap();
-
+        let (dir, process) = start_kms(&format!(
+            "addr = \"tcp://{peer_id}@127.0.0.1:{port}\"\nsecret_key = \"{}\"",
+            private_key_copy(SECRET_CONNECTION_KEY_PATH)
+        ));
         let (socket, _) = listener.accept().unwrap();
+
         Self {
             process,
             socket: KmsSocket::Tcp(socket),
-            _state_dir: state_dir,
+            _dirs: vec![dir],
         }
     }
 
     /// Spawn the KMS process and connect to the Unix listener
-    pub fn create_unix(key_type: &KeyType) -> Self {
-        // Create a random socket path and a config file
-        let mut rng = rand::thread_rng();
-        let letter: char = rng.gen_range(b'a'..=b'z') as char;
-        let number: u32 = rng.gen_range(0..=999999);
-        let socket_path = format!("/tmp/tmkms-{letter}{number:06}.sock");
-        let state_dir = TempDir::new().unwrap();
-        let config = KmsProcess::create_unix_config(&socket_path, key_type, &state_dir);
+    pub fn create_unix() -> Self {
+        let dir = TempDir::new().unwrap();
+        let socket_path = dir.path().join("validator.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
 
-        // Start listening for connections via the Unix socket
-        let listener = UnixListener::bind(socket_path).unwrap();
-
-        // Fire up the KMS process and allow it to connect to our Unix socket
-        let args = &["start", "-c", config.path().to_str().unwrap()];
-        let process = Command::new(KMS_EXE_PATH).args(args).spawn().unwrap();
-
+        let (state_dir, process) =
+            start_kms(&format!("addr = \"unix://{}\"", socket_path.display()));
         let (socket, _) = listener.accept().unwrap();
+
         Self {
             process,
             socket: KmsSocket::Unix(socket),
-            _state_dir: state_dir,
+            _dirs: vec![dir, state_dir],
         }
-    }
-
-    /// Create a config file for a TCP KMS and return its path
-    fn create_tcp_config(port: u16, key_type: &KeyType, state_dir: &TempDir) -> NamedTempFile {
-        let mut config_file = NamedTempFile::new().unwrap();
-        let state_file = state_dir.path().join("priv_validator_state.json");
-        create_state_file(&state_file);
-        let pub_key = test_ed25519_signing_keypair().verifying_key();
-        let peer_id = PublicKey::from(pub_key).peer_id();
-
-        writeln!(
-            config_file,
-            r#"
-            [[chain]]
-            id = "test_chain_id"
-            key_format = {{ type = "bech32", account_key_prefix = "cosmospub", consensus_key_prefix = "cosmosvalconspub" }}
-            state_file = "{}"
-
-            [[validator]]
-            addr = "tcp://{}@127.0.0.1:{}"
-            chain_id = "test_chain_id"
-            max_height = "500000"
-            reconnect = false
-            secret_key = "{}"
-
-            [[providers.softsign]]
-            chain_ids = ["test_chain_id"]
-            key_format = "base64"
-            path = "{}"
-            key_type = "{}"
-        "#,
-            state_file.display(), peer_id, port, private_key_copy(SECRET_CONNECTION_KEY_PATH),
-            signing_key_path(key_type), key_type
-        ).unwrap();
-
-        config_file
-    }
-
-    /// Create a config file for a UNIX KMS and return its path
-    fn create_unix_config(
-        socket_path: &str,
-        key_type: &KeyType,
-        state_dir: &TempDir,
-    ) -> NamedTempFile {
-        let mut config_file = NamedTempFile::new().unwrap();
-        let key_path = signing_key_path(key_type);
-        let state_file = state_dir.path().join("priv_validator_state.json");
-        create_state_file(&state_file);
-        let state_file = state_file.display();
-        writeln!(
-            config_file,
-            r#"
-            [[chain]]
-            id = "test_chain_id"
-            key_format = {{ type = "bech32", account_key_prefix = "cosmospub", consensus_key_prefix = "cosmosvalconspub" }}
-            state_file = "{state_file}"
-
-            [[validator]]
-            addr = "unix://{socket_path}"
-            chain_id = "test_chain_id"
-            max_height = "500000"
-
-            [[providers.softsign]]
-            chain_ids = ["test_chain_id"]
-            key_format = "base64"
-            path = "{key_path}"
-            key_type = "{key_type}"
-        "#
-        )
-            .unwrap();
-
-        config_file
     }
 
     /// Get a connection from the socket
@@ -245,6 +164,64 @@ impl KmsProcess {
     }
 }
 
+/// Start vsignd with a fresh mock plugin, a state file in step with it, and the given
+/// `[[validator]]` address lines
+fn start_kms(validator: &str) -> (TempDir, Child) {
+    let dir = TempDir::new().unwrap();
+    let bao = mock_bao::MockBao::start(test_ed25519_signing_keypair(), CHAIN_ID);
+
+    // A state file that has seen the plugin's state, as `vsignd signer adopt` would leave it
+    let state_file = dir.path().join("priv_validator_state.json");
+    let mut state =
+        vsign::chain::State::create(&state_file, &CHAIN_ID.parse().unwrap(), 0).unwrap();
+    state
+        .set_signer_mark(SignerMark {
+            generation: mock_bao::GENERATION.to_owned(),
+            seq: 0,
+        })
+        .unwrap();
+    drop(state);
+
+    let token = dir.path().join("token");
+    std::fs::write(&token, "test-token").unwrap();
+
+    let mut config = NamedTempFile::new_in(dir.path()).unwrap();
+    writeln!(
+        config,
+        r#"
+        [[chain]]
+        id = "{CHAIN_ID}"
+        key_format = {{ type = "bech32", consensus_key_prefix = "cosmosvalconspub" }}
+        state_file = "{}"
+        sign_raw_bytes = true
+
+        [[validator]]
+        chain_id = "{CHAIN_ID}"
+        max_height = "500000"
+        reconnect = false
+        {validator}
+
+        [[providers.openbao]]
+        addr = "{}"
+        auth = {{ method = "token", token_file = "{}" }}
+        signing_keys = [{{ chain_id = "{CHAIN_ID}", key_name = "val" }}]
+        "#,
+        state_file.display(),
+        bao.addr,
+        token.display(),
+    )
+    .unwrap();
+
+    let process = Command::new(KMS_EXE_PATH)
+        .args(["start", "-c", config.path().to_str().unwrap()])
+        .spawn()
+        .unwrap();
+    // The config file stays in `dir` until the test ends
+    config.keep().unwrap();
+
+    (dir, process)
+}
+
 /// A struct to hold protocol integration tests contexts
 struct ProtocolTester {
     tcp_device: KmsProcess,
@@ -254,13 +231,13 @@ struct ProtocolTester {
 }
 
 impl ProtocolTester {
-    pub fn apply<F>(key_type: &KeyType, functor: F)
+    pub fn apply<F>(functor: F)
     where
         F: FnOnce(ProtocolTester),
     {
-        let tcp_device = KmsProcess::create_tcp(key_type);
+        let tcp_device = KmsProcess::create_tcp();
         let tcp_connection = tcp_device.create_connection();
-        let unix_device = KmsProcess::create_unix(key_type);
+        let unix_device = KmsProcess::create_unix();
         let unix_connection = unix_device.create_connection();
 
         functor(Self {
@@ -298,26 +275,22 @@ impl WriteMsg<proto::privval::Message> for ProtocolTester {
     }
 }
 
-/// Get the Ed25519 signing keypair used by the tests
-fn test_ed25519_signing_keypair() -> ed25519::SigningKey {
-    vsign::key_utils::load_signing_key(signing_key_path(&KeyType::Consensus)).unwrap()
+/// The validator's consensus key, held by the mock plugin
+fn test_ed25519_signing_keypair() -> ed25519_dalek::SigningKey {
+    vsign::key_utils::load_identity_key(private_key_copy(SIGNING_ED25519_KEY_PATH)).unwrap()
 }
 
-/// Get the Ed25519 identity keypair used by the tests
+/// Identity of both ends of the Secret Connection
 fn test_ed25519_identity_keypair() -> ed25519_dalek::SigningKey {
-    vsign::key_utils::load_identity_key(signing_key_path(&KeyType::Consensus)).unwrap()
+    test_ed25519_signing_keypair()
 }
 
-/// Get the Secp256k1 signing keypair used by the tests
-fn test_secp256k1_keypair() -> (k256::ecdsa::SigningKey, k256::ecdsa::VerifyingKey) {
-    vsign::key_utils::load_base64_secp256k1_key(signing_key_path(&KeyType::Account)).unwrap()
-}
-
-fn signing_key_path(key_type: &KeyType) -> String {
-    private_key_copy(match key_type {
-        KeyType::Account => SIGNING_SECP256K1_KEY_PATH,
-        KeyType::Consensus => SIGNING_ED25519_KEY_PATH,
-    })
+fn verify(signable_bytes: &[u8], signature: &[u8]) {
+    let signature = ed25519::Signature::try_from(signature).unwrap();
+    test_ed25519_signing_keypair()
+        .verifying_key()
+        .verify(signable_bytes, &signature)
+        .unwrap();
 }
 
 /// Extract the actual length of an amino message
@@ -330,31 +303,60 @@ pub fn extract_actual_len(buf: &[u8]) -> Result<u64, prost::DecodeError> {
     Ok(actual_len + (prost::encoding::encoded_len_varint(actual_len) as u64))
 }
 
-#[test]
-fn test_handle_and_sign_proposal_account() {
-    handle_and_sign_proposal(KeyType::Account)
-}
-
-#[test]
-fn test_handle_and_sign_proposal_consensus() {
-    handle_and_sign_proposal(KeyType::Consensus)
-}
-
-fn handle_and_sign_proposal(key_type: KeyType) {
-    let chain_id = "test_chain_id";
-
+fn timestamp() -> proto::google::protobuf::Timestamp {
     let dt = "2018-02-11T07:09:22.765Z".parse::<DateTime<Utc>>().unwrap();
-    let t = proto::google::protobuf::Timestamp {
+    proto::google::protobuf::Timestamp {
         seconds: dt.timestamp(),
         nanos: dt.timestamp_subsec_nanos() as i32,
-    };
+    }
+}
 
-    ProtocolTester::apply(&key_type, |mut pt| {
+fn test_vote(height: i64) -> proto::types::v1beta1::Vote {
+    proto::types::v1beta1::Vote {
+        r#type: 0x01,
+        height,
+        round: 2,
+        timestamp: Some(timestamp()),
+        block_id: Some(proto::types::v1beta1::BlockId {
+            hash: b"some hash00000000000000000000000".to_vec(),
+            part_set_header: Some(proto::types::v1beta1::PartSetHeader {
+                total: 1000000,
+                hash: b"parts_hash0000000000000000000000".to_vec(),
+            }),
+        }),
+        validator_address: vec![
+            0xa3, 0xb2, 0xcc, 0xdd, 0x71, 0x86, 0xf1, 0x68, 0x5f, 0x21, 0xf2, 0x48, 0x2a, 0xf4,
+            0xfb, 0x34, 0x46, 0xa8, 0x4b, 0x35,
+        ],
+        validator_index: 56789,
+        signature: vec![],
+    }
+}
+
+fn sign_vote(
+    pt: &mut ProtocolTester,
+    vote: proto::types::v1beta1::Vote,
+) -> proto::privval::v1beta1::SignedVoteResponse {
+    let request = proto::privval::v1beta1::SignVoteRequest {
+        vote: Some(vote),
+        chain_id: CHAIN_ID.into(),
+    };
+    send_request(proto::privval::message::Sum::SignVoteRequest(request), pt);
+
+    match read_response(pt) {
+        proto::privval::message::Sum::SignedVoteResponse(resp) => resp,
+        other => panic!("unexpected message type in response: {other:?}"),
+    }
+}
+
+#[test]
+fn test_handle_and_sign_proposal() {
+    ProtocolTester::apply(|mut pt| {
         let proposal = proto::types::v1beta1::Proposal {
             r#type: ConsensusMsgType::Proposal.into(),
             height: 12345,
             round: 1,
-            timestamp: Some(t),
+            timestamp: Some(timestamp()),
             pol_round: -1,
             block_id: Some(proto::types::v1beta1::BlockId {
                 hash: vec![0xab; 32],
@@ -370,7 +372,7 @@ fn handle_and_sign_proposal(key_type: KeyType) {
 
         let request = proto::privval::v1beta1::SignProposalRequest {
             proposal: Some(proposal),
-            chain_id: chain_id.into(),
+            chain_id: CHAIN_ID.into(),
         };
 
         send_request(
@@ -383,223 +385,77 @@ fn handle_and_sign_proposal(key_type: KeyType) {
             other => panic!("unexpected message type in response: {other:?}"),
         };
 
-        let signable_bytes = signable_msg
-            .canonical_bytes(chain_id.parse().unwrap())
-            .unwrap();
-
         let prop = response
             .proposal
             .expect("proposal should be embedded but none was found");
-
-        let r = match key_type {
-            KeyType::Account => {
-                let signature =
-                    k256::ecdsa::Signature::try_from(prop.signature.as_slice()).unwrap();
-                test_secp256k1_keypair()
-                    .1
-                    .verify(&signable_bytes, &signature)
-            }
-            KeyType::Consensus => {
-                let signature = ed25519::Signature::try_from(prop.signature.as_slice()).unwrap();
-                test_ed25519_signing_keypair()
-                    .verifying_key()
-                    .verify(&signable_bytes, &signature)
-            }
-        };
-        assert!(r.is_ok());
+        verify(
+            &signable_msg
+                .canonical_bytes(CHAIN_ID.parse().unwrap())
+                .unwrap(),
+            &prop.signature,
+        );
     });
 }
 
 #[test]
-fn test_handle_and_sign_vote_account() {
-    handle_and_sign_vote(KeyType::Account)
-}
-
-#[test]
-fn test_handle_and_sign_vote_consensus() {
-    handle_and_sign_vote(KeyType::Consensus)
-}
-
-fn handle_and_sign_vote(key_type: KeyType) {
-    let chain_id = "test_chain_id";
-
-    let dt = "2018-02-11T07:09:22.765Z".parse::<DateTime<Utc>>().unwrap();
-    let t = proto::google::protobuf::Timestamp {
-        seconds: dt.timestamp(),
-        nanos: dt.timestamp_subsec_nanos() as i32,
-    };
-
-    ProtocolTester::apply(&key_type, |mut pt| {
-        let vote_msg = proto::types::v1beta1::Vote {
-            r#type: 0x01,
-            height: 12345,
-            round: 2,
-            timestamp: Some(t),
-            block_id: Some(proto::types::v1beta1::BlockId {
-                hash: b"some hash00000000000000000000000".to_vec(),
-                part_set_header: Some(proto::types::v1beta1::PartSetHeader {
-                    total: 1000000,
-                    hash: b"parts_hash0000000000000000000000".to_vec(),
-                }),
-            }),
-            validator_address: vec![
-                0xa3, 0xb2, 0xcc, 0xdd, 0x71, 0x86, 0xf1, 0x68, 0x5f, 0x21, 0xf2, 0x48, 0x2a, 0xf4,
-                0xfb, 0x34, 0x46, 0xa8, 0x4b, 0x35,
-            ],
-            validator_index: 56789,
-            signature: vec![],
-            // extension: vec![],
-            // extension_signature: vec![],
-        };
-
-        let signable_msg = ConsensusMsg::try_from(vote_msg.clone()).unwrap();
-
-        let vote = proto::privval::v1beta1::SignVoteRequest {
-            vote: Some(vote_msg),
-            chain_id: chain_id.into(),
-            // skip_extension_signing: false,
-        };
-
-        send_request(proto::privval::message::Sum::SignVoteRequest(vote), &mut pt);
-
-        let request = match read_response(&mut pt) {
-            proto::privval::message::Sum::SignedVoteResponse(resp) => resp,
-            other => panic!("unexpected message type in response: {other:?}"),
-        };
-
-        let signable_bytes = signable_msg
-            .canonical_bytes(chain_id.parse().unwrap())
+fn test_handle_and_sign_vote() {
+    ProtocolTester::apply(|mut pt| {
+        let vote = test_vote(12345);
+        let signable_bytes = ConsensusMsg::try_from(vote.clone())
+            .unwrap()
+            .canonical_bytes(CHAIN_ID.parse().unwrap())
             .unwrap();
 
-        let vote_msg: proto::types::v1beta1::Vote = request
+        let signed = sign_vote(&mut pt, vote)
             .vote
-            .expect("vote should be embedded int the response but none was found");
-
-        let sig: Vec<u8> = vote_msg.signature;
-        assert_ne!(sig.len(), 0);
-
-        let r = match key_type {
-            KeyType::Account => {
-                let signature = k256::ecdsa::Signature::try_from(sig.as_slice()).unwrap();
-                test_secp256k1_keypair()
-                    .1
-                    .verify(&signable_bytes, &signature)
-            }
-            KeyType::Consensus => {
-                let signature = ed25519::Signature::try_from(sig.as_slice()).unwrap();
-                test_ed25519_signing_keypair()
-                    .verifying_key()
-                    .verify(&signable_bytes, &signature)
-            }
-        };
-        assert!(r.is_ok());
+            .expect("vote should be embedded in the response but none was found");
+        verify(&signable_bytes, &signed.signature);
     });
 }
 
 #[test]
-#[should_panic]
-fn test_exceed_max_height_account() {
-    exceed_max_height(KeyType::Account)
+fn test_exceed_max_height() {
+    ProtocolTester::apply(|mut pt| {
+        // Refused with an error response, and the session goes on
+        let refused = sign_vote(&mut pt, test_vote(500001));
+        assert!(refused.vote.is_none());
+        let error = refused.error.expect("an error response");
+        assert!(error.description.contains("500000"), "{error:?}");
+
+        let signed = sign_vote(&mut pt, test_vote(12345));
+        assert!(signed.vote.is_some(), "{signed:?}");
+    });
 }
 
 #[test]
-#[should_panic]
-fn test_exceed_max_height_consensus() {
-    exceed_max_height(KeyType::Consensus)
-}
-
-fn exceed_max_height(key_type: KeyType) {
-    let chain_id = "test_chain_id";
-
-    let dt = "2018-02-11T07:09:22.765Z".parse::<DateTime<Utc>>().unwrap();
-    let t = proto::google::protobuf::Timestamp {
-        seconds: dt.timestamp(),
-        nanos: dt.timestamp_subsec_nanos() as i32,
-    };
-
-    ProtocolTester::apply(&key_type, |mut pt| {
-        let vote_msg = proto::types::v1beta1::Vote {
-            r#type: 0x01,
-            height: 500001,
-            round: 2,
-            timestamp: Some(t),
-            block_id: Some(proto::types::v1beta1::BlockId {
-                hash: b"some hash00000000000000000000000".to_vec(),
-                part_set_header: Some(proto::types::v1beta1::PartSetHeader {
-                    total: 1000000,
-                    hash: b"parts_hash0000000000000000000000".to_vec(),
-                }),
-            }),
-            validator_address: vec![
-                0xa3, 0xb2, 0xcc, 0xdd, 0x71, 0x86, 0xf1, 0x68, 0x5f, 0x21, 0xf2, 0x48, 0x2a, 0xf4,
-                0xfb, 0x34, 0x46, 0xa8, 0x4b, 0x35,
-            ],
-            validator_index: 56789,
-            signature: vec![],
-            // extension: vec![],
-            // extension_signature: vec![],
+fn test_sign_raw_bytes() {
+    ProtocolTester::apply(|mut pt| {
+        let request = proto::privval::celestia::SignRawBytesRequest {
+            chain_id: CHAIN_ID.into(),
+            raw_bytes: b"compact block commitment".to_vec(),
+            unique_id: "compactBlock".into(),
         };
+        let signable_bytes = ed25519::raw_bytes_sign_bytes(&request);
+        send_request(
+            proto::privval::message::Sum::SignRawBytesRequest(request),
+            &mut pt,
+        );
 
-        let signable_msg = ConsensusMsg::try_from(vote_msg.clone()).unwrap();
-
-        let vote = proto::privval::v1beta1::SignVoteRequest {
-            vote: Some(vote_msg),
-            chain_id: chain_id.into(),
-            // skip_extension_signing: false,
-        };
-
-        send_request(proto::privval::message::Sum::SignVoteRequest(vote), &mut pt);
-
-        let response = match read_response(&mut pt) {
-            proto::privval::message::Sum::SignedVoteResponse(resp) => resp,
+        match read_response(&mut pt) {
+            proto::privval::message::Sum::SignedRawBytesResponse(resp) => {
+                assert!(resp.error.is_none(), "{resp:?}");
+                verify(&signable_bytes, &resp.signature);
+            }
             other => panic!("unexpected message type in response: {other:?}"),
-        };
-
-        let signable_bytes = signable_msg
-            .canonical_bytes(chain_id.parse().unwrap())
-            .unwrap();
-
-        let vote_msg = response
-            .vote
-            .expect("vote should be embedded int the response but none was found");
-
-        let sig: Vec<u8> = vote_msg.signature;
-        assert_ne!(sig.len(), 0);
-
-        let r = match key_type {
-            KeyType::Account => {
-                let signature = k256::ecdsa::Signature::try_from(sig.as_slice()).unwrap();
-                test_secp256k1_keypair()
-                    .1
-                    .verify(&signable_bytes, &signature)
-            }
-            KeyType::Consensus => {
-                let signature = ed25519::Signature::try_from(sig.as_slice()).unwrap();
-                test_ed25519_signing_keypair()
-                    .verifying_key()
-                    .verify(&signable_bytes, &signature)
-            }
-        };
-        assert!(r.is_ok());
+        }
     });
 }
 
 #[test]
-fn test_handle_and_sign_get_publickey_account() {
-    handle_and_sign_get_publickey(KeyType::Account)
-}
-
-#[test]
-fn test_handle_and_sign_get_publickey_consensus() {
-    handle_and_sign_get_publickey(KeyType::Consensus)
-}
-
-fn handle_and_sign_get_publickey(key_type: KeyType) {
-    let chain_id = "test_chain_id";
-
-    ProtocolTester::apply(&key_type, |mut pt| {
+fn test_handle_and_sign_get_publickey() {
+    ProtocolTester::apply(|mut pt| {
         let request = proto::privval::v1beta1::PubKeyRequest {
-            chain_id: chain_id.into(),
+            chain_id: CHAIN_ID.into(),
         };
 
         send_request(
@@ -612,26 +468,19 @@ fn handle_and_sign_get_publickey(key_type: KeyType) {
             other => panic!("unexpected message type in response: {other:?}"),
         };
 
-        let pub_key = response
-            .pub_key
-            .and_then(|pk| pk.sum)
-            .expect("missing public key");
-
-        let pk_bytes = match pub_key {
-            proto::crypto::v1::public_key::Sum::Ed25519(bytes) => bytes,
-            proto::crypto::v1::public_key::Sum::Secp256k1(bytes) => bytes,
-            other => panic!("unexpected public key type in response: {other:?}"),
-        };
-
-        assert_ne!(pk_bytes.len(), 0);
+        match response.pub_key.and_then(|pk| pk.sum) {
+            Some(proto::crypto::v1::public_key::Sum::Ed25519(bytes)) => assert_eq!(
+                bytes,
+                test_ed25519_signing_keypair().verifying_key().as_bytes()
+            ),
+            other => panic!("unexpected public key in response: {other:?}"),
+        }
     });
 }
 
 #[test]
 fn test_handle_and_sign_ping_pong() {
-    let key_type = KeyType::Consensus;
-
-    ProtocolTester::apply(&key_type, |mut pt| {
+    ProtocolTester::apply(|mut pt| {
         let request = proto::privval::v1beta1::PingRequest {};
         send_request(proto::privval::message::Sum::PingRequest(request), &mut pt);
         read_response(&mut pt);

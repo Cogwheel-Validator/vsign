@@ -50,7 +50,7 @@ pub fn init(registry: &mut chain::Registry, configs: &[OpenBaoConfig]) -> Result
                     format_err!(OpenBaoError, "signer plugin key `{}`: {}", key.key_name, e)
                 })?;
 
-            let signer = ed25519::Signer::new_consensus_only(
+            let signer = ed25519::Signer::new(
                 SigningProvider::OpenBao,
                 CometbftKey::ConsensusKey(PublicKey::from(public_key)),
                 Arc::new(signing_key),
@@ -507,7 +507,6 @@ mod tests {
         config::provider::openbao::SigningKeyConfig, proto::privval::celestia::SignRawBytesRequest,
     };
     use base64::Engine as _;
-    use cometbft::public_key::Ed25519;
     use signature::Signer as _;
     use std::{
         io::{Read, Write},
@@ -1066,16 +1065,6 @@ mod tests {
                 .signer_mark,
             Some(mark("gen-1", 9))
         );
-
-        // The key can't be used to sign anything but consensus messages
-        let signer = ed25519::Signer::new_consensus_only(
-            SigningProvider::OpenBao,
-            CometbftKey::ConsensusKey(PublicKey::from(
-                Ed25519::try_from(key.verifying_key().as_bytes().as_slice()).unwrap(),
-            )),
-            Arc::new(signing_key),
-        );
-        assert!(signer.sign(b"raw bytes").is_err());
     }
 
     #[test]

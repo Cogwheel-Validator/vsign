@@ -1,18 +1,11 @@
 //! Subcommands of the `vsignd` command-line application
 
 pub mod init;
-#[cfg(feature = "openbao")]
 pub mod signer;
-#[cfg(feature = "softsign")]
-pub mod softsign;
 pub mod start;
 pub mod state;
 pub mod version;
 
-#[cfg(feature = "softsign")]
-pub use self::softsign::SoftsignCommand;
-
-#[cfg(feature = "openbao")]
 pub use self::signer::SignerCommand;
 
 pub use self::{
@@ -41,13 +34,7 @@ pub enum KmsCommand {
     /// initialize KMS configuration
     Init(InitCommand),
 
-    /// subcommands for software signer
-    #[cfg(feature = "softsign")]
-    #[command(subcommand)]
-    Softsign(SoftsignCommand),
-
     /// subcommands for the OpenBao signer plugin
-    #[cfg(feature = "openbao")]
     #[command(subcommand)]
     Signer(SignerCommand),
 
@@ -76,9 +63,6 @@ impl Runnable for KmsCommand {
     fn run(&self) {
         match self {
             KmsCommand::Init(cmd) => cmd.run(),
-            #[cfg(feature = "softsign")]
-            KmsCommand::Softsign(cmd) => cmd.run(),
-            #[cfg(feature = "openbao")]
             KmsCommand::Signer(cmd) => cmd.run(),
             KmsCommand::Start(cmd) => cmd.run(),
             KmsCommand::State(cmd) => cmd.run(),

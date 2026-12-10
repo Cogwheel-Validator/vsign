@@ -1,44 +1,27 @@
-//! Signing keyring. Presently specialized for Ed25519 and ECDSA.
+//! Signing keyring: the consensus key of a chain
 
-pub mod ecdsa;
 pub mod ed25519;
 pub mod format;
 pub mod providers;
-pub mod signature;
 
-pub use self::{format::Format, providers::SigningProvider, signature::Signature};
+pub use self::{
+    ed25519::{ConsensusSignature, Signature},
+    format::Format,
+    providers::SigningProvider,
+};
 use crate::{
-    Map, chain,
+    chain,
     config::provider::ProviderConfig,
     error::{Error, ErrorKind::*},
     prelude::*,
+    proto::privval::celestia::SignRawBytesRequest,
 };
-use cometbft::{CometbftKey, account};
+use cometbft::CometbftKey;
 
-/// The result of signing a consensus message with whichever key the keyring holds.
-///
-/// See [`ed25519::ConsensusSignature`] for the fields.
-pub struct ConsensusSignature {
-    /// Signature of the vote or proposal
-    pub signature: Signature,
-
-    /// The bytes the signature is over, when they are not the bytes that were asked for
-    pub signed_bytes: Option<Vec<u8>>,
-
-    /// Signature of the vote extension, if one was given
-    pub extension_signature: Option<Signature>,
-
-    /// State of the signer after this signature, for signers that track it
-    pub signer_mark: Option<chain::state::SignerMark>,
-}
-
-/// Signing keyring
+/// Signing keyring of a chain. It holds at most one consensus key.
 pub struct KeyRing {
-    /// ECDSA keys in the keyring
-    ecdsa_keys: Map<CometbftKey, ecdsa::Signer>,
-
-    /// Ed25519 keys in the keyring
-    ed25519_keys: Map<CometbftKey, ed25519::Signer>,
+    /// The consensus key, once a provider has added it
+    consensus_key: Option<ed25519::Signer>,
 
     /// Formatting configuration when displaying keys (e.g. bech32)
     format: Format,
@@ -48,60 +31,17 @@ impl KeyRing {
     /// Create a new keyring
     pub fn new(format: Format) -> Self {
         Self {
-            ecdsa_keys: Map::new(),
-            ed25519_keys: Map::new(),
+            consensus_key: None,
             format,
         }
     }
 
-    /// Add na ECDSA key to the keyring, returning an error if we already have a
-    /// signer registered for the given public key
-    pub fn add_ecdsa(&mut self, signer: ecdsa::Signer) -> Result<(), Error> {
-        let provider = signer.provider();
-        let public_key = signer.public_key();
-        let public_key_serialized = self.format.serialize(public_key);
-        let key_type = match public_key {
-            CometbftKey::AccountKey(_) => "account",
-            CometbftKey::ConsensusKey(_) => unimplemented!(
-                "ECDSA consensus keys unsupported: {:?}",
-                public_key_serialized
-            ),
-        };
-
-        info!(
-            "[keyring:{}] added {} ECDSA key: {}",
-            provider, key_type, public_key_serialized
-        );
-
-        if let Some(other) = self.ecdsa_keys.insert(public_key, signer) {
-            fail!(
-                InvalidKey,
-                "[keyring:{}] duplicate key {} already registered as {}",
-                provider,
-                public_key_serialized,
-                other.provider(),
-            )
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Add a key to the keyring, returning an error if we already have a
-    /// signer registered for the given public key
+    /// Add the consensus key. A chain takes exactly one.
     pub fn add_ed25519(&mut self, signer: ed25519::Signer) -> Result<(), Error> {
         let provider = signer.provider();
-        let public_key = signer.public_key();
-        let public_key_serialized = self.format.serialize(public_key);
-        let key_type = match public_key {
-            CometbftKey::AccountKey(_) => unimplemented!(
-                "Ed25519 account keys unsupported: {:?}",
-                public_key_serialized
-            ),
-            CometbftKey::ConsensusKey(_) => "consensus",
-        };
 
         // Which key signs a vote must never be ambiguous
-        if let Some(other) = self.ed25519_keys.values().next() {
+        if let Some(other) = &self.consensus_key {
             fail!(
                 InvalidKey,
                 "[keyring:{}] a chain takes one consensus key, but one from {} is already \
@@ -112,192 +52,42 @@ impl KeyRing {
         }
 
         info!(
-            "[keyring:{}] added {} Ed25519 key: {}",
-            provider, key_type, public_key_serialized
+            "[keyring:{}] added consensus Ed25519 key: {}",
+            provider,
+            self.format.serialize(signer.public_key())
         );
 
-        if let Some(other) = self.ed25519_keys.insert(public_key, signer) {
-            fail!(
-                InvalidKey,
-                "[keyring:{}] duplicate key {} already registered as {}",
-                provider,
-                public_key_serialized,
-                other.provider(),
-            )
-        } else {
-            Ok(())
-        }
+        self.consensus_key = Some(signer);
+        Ok(())
     }
 
-    /// Get the default Ed25519 (i.e. consensus) public key for this keyring
+    /// The consensus public key
     pub fn default_pubkey(&self) -> Result<CometbftKey, Error> {
-        if !self.ed25519_keys.is_empty() {
-            let mut keys = self.ed25519_keys.keys();
-
-            if keys.len() == 1 {
-                Ok(*keys.next().unwrap())
-            } else {
-                fail!(InvalidKey, "expected only one ed25519 key in keyring");
-            }
-        } else if !self.ecdsa_keys.is_empty() {
-            let mut keys = self.ecdsa_keys.keys();
-
-            if keys.len() == 1 {
-                Ok(*keys.next().unwrap())
-            } else {
-                fail!(InvalidKey, "expected only one ecdsa key in keyring");
-            }
-        } else {
-            fail!(InvalidKey, "keyring is empty");
-        }
-    }
-
-    /// Get ECDSA public key bytes for a given account ID
-    pub fn get_account_pubkey(&self, account_id: account::Id) -> Option<cometbft::PublicKey> {
-        for key in self.ecdsa_keys.keys() {
-            if let CometbftKey::AccountKey(pk) = key
-                && account_id == account::Id::from(*pk)
-            {
-                return Some(*pk);
-            }
-        }
-
-        None
-    }
-
-    /// Sign a message using ECDSA
-    pub fn sign_ecdsa(
-        &self,
-        account_id: account::Id,
-        msg: &[u8],
-    ) -> Result<ecdsa::Signature, Error> {
-        for (key, signer) in &self.ecdsa_keys {
-            if let CometbftKey::AccountKey(pk) = key
-                && account_id == account::Id::from(*pk)
-            {
-                return signer.sign(msg);
-            }
-        }
-
-        fail!(
-            InvalidKey,
-            "no ECDSA key in keyring for account ID: {}",
-            account_id
-        )
+        Ok(self.signer()?.public_key())
     }
 
     /// Sign a vote or proposal, and its vote extension if any, with the consensus key
     pub fn sign_consensus(
         &self,
-        public_key: Option<&CometbftKey>,
         msg: &[u8],
         extension: Option<&[u8]>,
     ) -> Result<ConsensusSignature, Error> {
-        if self.ed25519_keys.len() > 1 || self.ecdsa_keys.len() > 1 {
-            fail!(SigningError, "expected only one key in keyring");
-        }
-
-        let ed25519_signer = match public_key {
-            Some(public_key) => self.ed25519_keys.get(public_key),
-            None => self.ed25519_keys.values().next(),
-        };
-
-        if let Some(signer) = ed25519_signer {
-            let signed = signer.sign_consensus(msg, extension)?;
-
-            return Ok(ConsensusSignature {
-                signature: Signature::Ed25519(signed.signature),
-                signed_bytes: signed.signed_bytes,
-                extension_signature: signed.extension_signature.map(Signature::Ed25519),
-                signer_mark: signed.signer_mark,
-            });
-        }
-
-        // No Ed25519 key: sign with whatever `sign` picks, one message at a time
-        Ok(ConsensusSignature {
-            signature: self.sign(public_key, msg)?,
-            signed_bytes: None,
-            extension_signature: extension
-                .map(|extension| self.sign(public_key, extension))
-                .transpose()?,
-            signer_mark: None,
-        })
+        self.signer()?.sign_consensus(msg, extension)
     }
 
-    /// Sign a raw-bytes request with the chain's consensus key
-    pub fn sign_raw_bytes(
-        &self,
-        req: &crate::proto::privval::celestia::SignRawBytesRequest,
-    ) -> Result<Signature, Error> {
-        let signer = self
-            .ed25519_keys
-            .values()
-            .next()
-            .ok_or_else(|| format_err!(InvalidKey, "no consensus key for raw-bytes signing"))?;
-
-        Ok(Signature::Ed25519(signer.sign_raw_bytes(req)?))
+    /// Sign a raw-bytes request with the consensus key
+    pub fn sign_raw_bytes(&self, req: &SignRawBytesRequest) -> Result<Signature, Error> {
+        self.signer()?.sign_raw_bytes(req)
     }
 
-    /// Sign a message using the secret key associated with the given public key
-    /// (if it is in our keyring)
-    pub fn sign(&self, public_key: Option<&CometbftKey>, msg: &[u8]) -> Result<Signature, Error> {
-        if self.ed25519_keys.len() > 1 || self.ecdsa_keys.len() > 1 {
-            fail!(SigningError, "expected only one key in keyring");
-        }
-
-        if !self.ed25519_keys.is_empty() {
-            let signer = match public_key {
-                Some(public_key) => self.ed25519_keys.get(public_key).ok_or_else(|| {
-                    format_err!(
-                        InvalidKey,
-                        "not in keyring: {}",
-                        match public_key {
-                            CometbftKey::AccountKey(pk) => pk.to_bech32(""),
-                            CometbftKey::ConsensusKey(pk) => pk.to_bech32(""),
-                        }
-                    )
-                }),
-                None => self
-                    .ed25519_keys
-                    .values()
-                    .next()
-                    .ok_or_else(|| format_err!(InvalidKey, "ed25519 keyring is empty")),
-            }?;
-
-            Ok(Signature::Ed25519(signer.sign(msg)?))
-        } else if !self.ecdsa_keys.is_empty() {
-            let signer = match public_key {
-                Some(public_key) => self.ecdsa_keys.get(public_key).ok_or_else(|| {
-                    format_err!(
-                        InvalidKey,
-                        "not in keyring: {}",
-                        match public_key {
-                            CometbftKey::AccountKey(pk) => pk.to_bech32(""),
-                            CometbftKey::ConsensusKey(pk) => pk.to_bech32(""),
-                        }
-                    )
-                }),
-                None => self
-                    .ecdsa_keys
-                    .values()
-                    .next()
-                    .ok_or_else(|| format_err!(InvalidKey, "ecdsa keyring is empty")),
-            }?;
-
-            Ok(Signature::Ecdsa(signer.sign(msg)?))
-        } else {
-            Err(format_err!(InvalidKey, "keyring is empty").into())
-        }
+    fn signer(&self) -> Result<&ed25519::Signer, Error> {
+        self.consensus_key
+            .as_ref()
+            .ok_or_else(|| format_err!(InvalidKey, "no consensus key is configured").into())
     }
 }
 
 /// Initialize the keyring from the configuration file
 pub fn load_config(registry: &mut chain::Registry, config: &ProviderConfig) -> Result<(), Error> {
-    #[cfg(feature = "softsign")]
-    providers::softsign::init(registry, &config.softsign)?;
-
-    #[cfg(feature = "openbao")]
-    providers::openbao::init(registry, &config.openbao)?;
-
-    Ok(())
+    providers::openbao::init(registry, &config.openbao)
 }
