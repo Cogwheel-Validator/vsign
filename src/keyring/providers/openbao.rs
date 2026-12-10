@@ -11,11 +11,10 @@ use crate::{
     chain,
     config::provider::openbao::{AuthConfig, OpenBaoConfig},
     error::{Error, ErrorKind::*},
-    keyring::{SigningProvider, ed25519},
+    keyring::{SigningProvider, signer as keyring_signer},
     prelude::*,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
-use cometbft::{CometbftKey, PublicKey};
 use serde_json::{Value, json};
 use std::{
     error::Error as StdError,
@@ -50,9 +49,9 @@ pub fn init(registry: &mut chain::Registry, configs: &[OpenBaoConfig]) -> Result
                     format_err!(OpenBaoError, "signer plugin key `{}`: {}", key.key_name, e)
                 })?;
 
-            let signer = ed25519::Signer::new(
+            let signer = keyring_signer::Signer::new(
                 SigningProvider::OpenBao,
-                CometbftKey::ConsensusKey(PublicKey::from(public_key)),
+                public_key,
                 Arc::new(signing_key),
             );
 
@@ -729,7 +728,7 @@ mod tests {
     use super::signer::{AdoptMode, PluginSigningKey, reconcile, set_adopt_mode};
     use crate::{
         chain::{Chain, Registry, State, state::SignerMark},
-        keyring::{Format, KeyRing, ed25519::ConsensusSigner},
+        keyring::{Format, KeyRing, signer as keyring_signer, signer::ConsensusSigner},
     };
 
     const CHAIN: &str = "test-chain-1";
@@ -792,7 +791,7 @@ mod tests {
                         .unwrap(),
                     unique_id: req.body["unique_id"].as_str().unwrap().to_owned(),
                 };
-                let bytes = ed25519::raw_bytes_sign_bytes(&req);
+                let bytes = keyring_signer::raw_bytes_sign_bytes(&req);
                 (
                     200,
                     json!({ "data": { "signature": BASE64.encode(key.sign(&bytes).to_bytes()) }}),
@@ -910,8 +909,13 @@ mod tests {
         let mut want = b"COMET::RAW_BYTES::SIGN".to_vec();
         want.push(40);
         want.extend_from_slice(b"\x0a\x0ctest-chain-1\x12\x0acommitment\x1a\x0ccompactBlock");
-        assert_eq!(ed25519::raw_bytes_sign_bytes(&req), want);
-        key.verifying_key().verify_strict(&want, &sig).unwrap();
+        assert_eq!(keyring_signer::raw_bytes_sign_bytes(&req), want);
+        key.verifying_key()
+            .verify_strict(
+                &want,
+                &ed25519_dalek::Signature::from_slice(&sig.0).unwrap(),
+            )
+            .unwrap();
 
         let request = mock.requests().pop().unwrap();
         assert_eq!(request.path, "/v1/signer/sign-raw/val");
@@ -1034,9 +1038,9 @@ mod tests {
         let signed = signing_key
             .sign_consensus(b"vote", Some(b"extension"))
             .unwrap();
-        assert_eq!(signed.signature.to_bytes(), key.sign(b"vote").to_bytes());
+        assert_eq!(signed.signature.0, key.sign(b"vote").to_bytes());
         assert_eq!(
-            signed.extension_signature.unwrap().to_bytes(),
+            signed.extension_signature.unwrap().0,
             key.sign(b"extension").to_bytes()
         );
         assert_eq!(signed.signed_bytes, None);
@@ -1099,7 +1103,7 @@ mod tests {
             .sign_consensus(b"vote with a later timestamp", None)
             .unwrap();
         assert_eq!(signed.signed_bytes, Some(earlier.clone()));
-        assert_eq!(signed.signature.to_bytes(), key.sign(&earlier).to_bytes());
+        assert_eq!(signed.signature.0, key.sign(&earlier).to_bytes());
     }
 
     /// Run against a real server with the signer plugin mounted at `signer/`, a key for chain

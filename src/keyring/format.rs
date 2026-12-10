@@ -1,11 +1,14 @@
 //! How a chain's consensus key is shown (logs and `init` output)
 
+use super::ConsensusPublicKey;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use cometbft::CometbftKey;
 use serde::{Deserialize, Serialize};
 
 /// Protobuf [`Any`] type URL for Ed25519 public keys
 const ED25519_TYPE_URL: &str = "/cosmos.crypto.ed25519.PubKey";
+
+/// Protobuf [`Any`] type URL for ML-DSA-65 public keys (Cosmos SDK 0.55)
+const ML_DSA_65_TYPE_URL: &str = "/cosmos.crypto.mldsa65.PubKey";
 
 /// Options for how keys for this chain are represented
 #[derive(Clone, Debug, Deserialize)]
@@ -29,21 +32,29 @@ pub enum Format {
 
 impl Format {
     /// Serialize a public key according to chain-specific rules
-    pub fn serialize(&self, public_key: CometbftKey) -> String {
-        let pk = match public_key {
-            CometbftKey::AccountKey(pk) | CometbftKey::ConsensusKey(pk) => pk,
-        };
-
-        match self {
-            Format::Bech32 {
-                consensus_key_prefix,
-            } => pk.to_bech32(consensus_key_prefix),
-            Format::CosmosJson => serde_json::to_string(&PublicKeyJson {
-                type_url: ED25519_TYPE_URL.to_owned(),
-                key: BASE64.encode(pk.to_bytes()),
-            })
-            .expect("JSON serialization error"),
-            Format::Hex => pk.to_hex(),
+    pub fn serialize(&self, public_key: &ConsensusPublicKey) -> String {
+        match (self, public_key) {
+            (
+                Format::Bech32 {
+                    consensus_key_prefix,
+                },
+                ConsensusPublicKey::Ed25519(bytes),
+            ) => cometbft::PublicKey::from_raw_ed25519(bytes)
+                .expect("checked when the key was loaded")
+                .to_bech32(consensus_key_prefix),
+            // Bech32 has no encoding for a 1952-byte key: fall back to the Cosmos JSON form
+            (Format::Bech32 { .. } | Format::CosmosJson, key) => {
+                serde_json::to_string(&PublicKeyJson {
+                    type_url: match key {
+                        ConsensusPublicKey::Ed25519(_) => ED25519_TYPE_URL,
+                        ConsensusPublicKey::MlDsa65(_) => ML_DSA_65_TYPE_URL,
+                    }
+                    .to_owned(),
+                    key: BASE64.encode(key.as_bytes()),
+                })
+                .expect("JSON serialization error")
+            }
+            (Format::Hex, key) => key.as_bytes().iter().map(|b| format!("{b:02X}")).collect(),
         }
     }
 }
@@ -65,8 +76,12 @@ struct PublicKeyJson {
 mod tests {
     use super::*;
 
-    fn key() -> CometbftKey {
-        CometbftKey::ConsensusKey(cometbft::PublicKey::from_raw_ed25519(&[0x42; 32]).unwrap())
+    fn key() -> ConsensusPublicKey {
+        ConsensusPublicKey::Ed25519(
+            *ed25519_dalek::SigningKey::from_bytes(&[0x42; 32])
+                .verifying_key()
+                .as_bytes(),
+        )
     }
 
     #[test]
@@ -76,11 +91,15 @@ mod tests {
                consensus_key_prefix = "cosmosvalconspub""#,
         )
         .unwrap();
-        assert!(format.serialize(key()).starts_with("cosmosvalconspub1"));
+        assert!(format.serialize(&key()).starts_with("cosmosvalconspub1"));
 
-        let json = Format::CosmosJson.serialize(key());
-        assert!(json.contains(ED25519_TYPE_URL) && json.contains(&BASE64.encode([0x42; 32])));
-        assert_eq!(Format::Hex.serialize(key()).len(), 64);
+        let json = Format::CosmosJson.serialize(&key());
+        assert!(json.contains(ED25519_TYPE_URL) && json.contains(&BASE64.encode(key().as_bytes())));
+        assert_eq!(Format::Hex.serialize(&key()).len(), 64);
+
+        // ML-DSA keys are too long for bech32
+        let mldsa = ConsensusPublicKey::MlDsa65(vec![7; 1952]);
+        assert!(format.serialize(&mldsa).contains(ML_DSA_65_TYPE_URL));
     }
 
     #[test]

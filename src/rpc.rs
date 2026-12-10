@@ -33,15 +33,16 @@ impl Request {
 
         let (req, chain_id) = match msg.sum {
             Some(proto::privval::message::Sum::SignVoteRequest(
-                proto::privval::v1beta1::SignVoteRequest {
+                proto::privval::vote::SignVoteRequest {
                     vote: Some(vote),
                     chain_id,
-                    //skip_extension_signing,
                 },
-            )) => (
-                Request::SignVote((vote.try_into()?, false)), //skip_extension_signing)),
-                chain_id,
-            ),
+            )) => {
+                let mut parsed: Vote = vote.to_v1beta1().try_into()?;
+                // iq-cometbft's protobuf type has no extension field: carry it over here
+                parsed.extension = vote.extension;
+                (Request::SignVote((parsed, false)), chain_id)
+            }
             Some(proto::privval::message::Sum::SignProposalRequest(
                 proto::privval::v1beta1::SignProposalRequest {
                     proposal: Some(proposal),
@@ -91,11 +92,11 @@ impl Request {
 /// RPC responses from the KMS
 #[derive(Debug)]
 pub enum Response {
-    SignedVote(proto::privval::v1beta1::SignedVoteResponse),
+    SignedVote(proto::privval::vote::SignedVoteResponse),
     SignedProposal(proto::privval::v1beta1::SignedProposalResponse),
     SignedRawBytes(proto::privval::celestia::SignedRawBytesResponse),
     Ping(proto::privval::v1beta1::PingResponse),
-    PublicKey(proto::privval::v1beta1::PubKeyResponse),
+    PublicKey(proto::privval::pubkey::PubKeyResponse),
 }
 
 impl Response {
@@ -126,7 +127,7 @@ impl Response {
                 })
             }
             ConsensusMsg::Vote(_) => {
-                Response::SignedVote(proto::privval::v1beta1::SignedVoteResponse {
+                Response::SignedVote(proto::privval::vote::SignedVoteResponse {
                     vote: None,
                     error: Some(error),
                 })
@@ -135,18 +136,34 @@ impl Response {
     }
 }
 
-impl From<ConsensusMsg> for Response {
-    fn from(msg: ConsensusMsg) -> Response {
+impl Response {
+    /// The signed message for the validator. Signatures go in as bytes: iq-cometbft's own
+    /// types only hold 64-byte signatures, and its protobuf vote has no extension fields.
+    pub fn signed(
+        msg: ConsensusMsg,
+        signature: Vec<u8>,
+        extension_signature: Option<Vec<u8>>,
+    ) -> Response {
         match msg {
             ConsensusMsg::Proposal(proposal) => {
+                let mut proposal: proto::types::v1beta1::Proposal = proposal.into();
+                proposal.signature = signature;
                 Response::SignedProposal(proto::privval::v1beta1::SignedProposalResponse {
-                    proposal: Some(proposal.into()),
+                    proposal: Some(proposal),
                     error: None,
                 })
             }
             ConsensusMsg::Vote(vote) => {
-                Response::SignedVote(proto::privval::v1beta1::SignedVoteResponse {
-                    vote: Some(vote.into()),
+                let extension = vote.extension.clone();
+                let mut vote =
+                    proto::privval::vote::Vote::from(proto::types::v1beta1::Vote::from(vote));
+                vote.signature = signature;
+                if let Some(extension_signature) = extension_signature {
+                    vote.extension = extension;
+                    vote.extension_signature = extension_signature;
+                }
+                Response::SignedVote(proto::privval::vote::SignedVoteResponse {
+                    vote: Some(vote),
                     error: None,
                 })
             }

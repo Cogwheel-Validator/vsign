@@ -3,7 +3,7 @@
 //!
 //! See `celestia.rs` for more information.
 
-use super::{celestia, v1beta1};
+use super::{celestia, pubkey, v1beta1, vote};
 
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Oneof)]
@@ -11,11 +11,11 @@ pub enum Sum {
     #[prost(message, tag = "1")]
     PubKeyRequest(v1beta1::PubKeyRequest),
     #[prost(message, tag = "2")]
-    PubKeyResponse(v1beta1::PubKeyResponse),
+    PubKeyResponse(pubkey::PubKeyResponse),
     #[prost(message, tag = "3")]
-    SignVoteRequest(v1beta1::SignVoteRequest),
+    SignVoteRequest(vote::SignVoteRequest),
     #[prost(message, tag = "4")]
-    SignedVoteResponse(v1beta1::SignedVoteResponse),
+    SignedVoteResponse(vote::SignedVoteResponse),
     #[prost(message, tag = "5")]
     SignProposalRequest(v1beta1::SignProposalRequest),
     #[prost(message, tag = "6")]

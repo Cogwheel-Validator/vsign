@@ -2,6 +2,8 @@
 
 pub mod celestia;
 pub mod message;
+pub mod pubkey;
+pub mod vote;
 
 pub use cometbft_proto::privval::v1beta1;
 

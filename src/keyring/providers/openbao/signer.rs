@@ -9,12 +9,14 @@ use super::{BASE64, BoxError, OpenBaoClient, validate_path};
 use crate::{
     chain::{self, state::SignerMark},
     config::provider::openbao::SigningKeyConfig,
-    keyring::ed25519::{self, ConsensusSignature, ConsensusSigner},
+    keyring::{
+        ConsensusPublicKey,
+        signer::{self, ConsensusSignature, ConsensusSigner, Signature},
+    },
     prelude::*,
     proto::privval::celestia::SignRawBytesRequest,
 };
 use base64::Engine as _;
-use cometbft::public_key::Ed25519;
 use serde_json::{Value, json};
 use std::sync::{
     Arc, Mutex, PoisonError,
@@ -114,7 +116,7 @@ pub(super) struct PluginSigningKey {
     key_name: String,
     sign_path: String,
     sign_raw_path: String,
-    verifying_key: ed25519_dalek::VerifyingKey,
+    public_key: ConsensusPublicKey,
     tracker: Mutex<Tracker>,
 }
 
@@ -124,17 +126,12 @@ impl PluginSigningKey {
         client: Arc<OpenBaoClient>,
         config: &SigningKeyConfig,
         registry: &chain::Registry,
-    ) -> Result<(Self, Ed25519), BoxError> {
+    ) -> Result<(Self, ConsensusPublicKey), BoxError> {
         let key_name = validate_path(&config.key_name, "key_name", false)?;
         let mount = &client.mount;
 
         let resp = client.request(&format!("{mount}/keys/{key_name}"), None)?;
         let data = &resp["data"];
-
-        let key_type = data["type"].as_str().unwrap_or_default();
-        if key_type != "ed25519" {
-            return Err(format!("expected a key of type `ed25519`, found `{key_type}`").into());
-        }
 
         // A plugin key signs for exactly one chain
         let chain_id = data["chain_id"].as_str().ok_or("key has no `chain_id`")?;
@@ -146,33 +143,27 @@ impl PluginSigningKey {
             .into());
         }
 
-        let public_key: [u8; 32] = BASE64
+        let key_type = data["type"].as_str().unwrap_or_default();
+        let public_key_bytes = BASE64
             .decode(
                 data["public_key"]
                     .as_str()
                     .ok_or("key has no `public_key`")?,
             )
-            .map_err(|e| format!("invalid base64 public key: {e}"))?
-            .try_into()
-            .map_err(|_| "public key is not 32 bytes long")?;
+            .map_err(|e| format!("invalid base64 public key: {e}"))?;
+        let public_key = ConsensusPublicKey::from_type_and_bytes(key_type, &public_key_bytes)?;
+        let public_key_b64 = BASE64.encode(public_key.as_bytes());
 
         if let Some(expected) = &config.expected_public_key
-            && expected.trim() != BASE64.encode(public_key)
+            && expected.trim() != public_key_b64
         {
             return Err(format!(
-                "the plugin holds public key {} under this name, but `expected_public_key` \
-                 is {}",
-                BASE64.encode(public_key),
+                "the plugin holds public key {public_key_b64} under this name, but \
+                 `expected_public_key` is {}",
                 expected.trim()
             )
             .into());
         }
-
-        let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&public_key)
-            .map_err(|e| format!("invalid ed25519 public key: {e}"))?;
-
-        let cometbft_key = Ed25519::try_from(public_key.as_slice())
-            .map_err(|e| format!("invalid ed25519 public key: {e}"))?;
 
         let resp = client.request(&format!("{mount}/state/{chain_id}"), None)?;
         let state = &resp["data"];
@@ -190,11 +181,12 @@ impl PluginSigningKey {
         chain_state.set_signer_mark(plugin_mark.clone())?;
 
         info!(
-            "signer plugin key `{}` for {}: public key {}, plugin state at height {} round {} \
-             step {} (seq {}, generation {}){}",
+            "signer plugin key `{}` for {}: {} public key {}, plugin state at height {} round \
+             {} step {} (seq {}, generation {}){}",
             key_name,
             chain_id,
-            BASE64.encode(public_key),
+            public_key.type_name(),
+            public_key_b64,
             state["height"],
             state["round"],
             state["step"].as_str().unwrap_or("?"),
@@ -217,13 +209,13 @@ impl PluginSigningKey {
                 sign_raw_path: format!("{mount}/sign-raw/{key_name}"),
                 client,
                 key_name,
-                verifying_key,
+                public_key: public_key.clone(),
                 tracker: Mutex::new(Tracker {
                     mark: plugin_mark,
                     halted: None,
                 }),
             },
-            cometbft_key,
+            public_key,
         ))
     }
 
@@ -308,24 +300,21 @@ impl PluginSigningKey {
         data: &Value,
         field: &str,
         msg: &[u8],
-    ) -> Result<ed25519::Signature, BoxError> {
-        let signature = ed25519::Signature::from_slice(&decode(data, field)?)
-            .map_err(|e| format!("invalid `{field}`: {e}"))?;
+    ) -> Result<Signature, BoxError> {
+        let signature = decode(data, field)?;
 
-        self.verifying_key
-            .verify_strict(msg, &signature)
-            .map_err(|_| {
-                format!("the plugin returned a `{field}` which doesn't verify with the public key")
-            })?;
+        self.public_key.verify(msg, &signature).map_err(|e| {
+            format!("the plugin returned a `{field}` which doesn't verify with the public key: {e}")
+        })?;
 
-        Ok(signature)
+        Ok(Signature(signature))
     }
 }
 
 impl PluginSigningKey {
     /// Ask the plugin to sign a raw-bytes request. It builds the domain-separated envelope
     /// itself; the signature is checked against the same envelope built here.
-    fn sign_raw(&self, req: &SignRawBytesRequest) -> Result<ed25519::Signature, BoxError> {
+    fn sign_raw(&self, req: &SignRawBytesRequest) -> Result<Signature, BoxError> {
         let body = json!({
             "chain_id": req.chain_id,
             "unique_id": req.unique_id,
@@ -336,7 +325,7 @@ impl PluginSigningKey {
         self.verified_signature(
             &resp["data"],
             "signature",
-            &ed25519::raw_bytes_sign_bytes(req),
+            &signer::raw_bytes_sign_bytes(req),
         )
     }
 }
@@ -351,10 +340,7 @@ impl ConsensusSigner for PluginSigningKey {
             .map_err(signature::Error::from_source)
     }
 
-    fn sign_raw_bytes(
-        &self,
-        req: &SignRawBytesRequest,
-    ) -> Result<ed25519::Signature, signature::Error> {
+    fn sign_raw_bytes(&self, req: &SignRawBytesRequest) -> Result<Signature, signature::Error> {
         self.sign_raw(req).map_err(signature::Error::from_source)
     }
 }

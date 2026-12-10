@@ -10,7 +10,7 @@ use crate::{
     proto,
     rpc::{Request, Response},
 };
-use cometbft::{CometbftKey, consensus};
+use cometbft::consensus;
 use cometbft_config::net;
 use std::{os::unix::net::UnixStream, time::Instant};
 
@@ -208,18 +208,20 @@ impl Session {
             );
         }
 
-        msg.add_consensus_signature(signed.signature);
         self.log_signing_request(&msg, started_at).unwrap();
 
-        if let Some(extension_sig) = signed.extension_signature {
-            msg.add_extension_signature(extension_sig)?;
+        if signed.extension_signature.is_some() {
             info!(
                 "[{}@{}] signed vote extension",
                 &self.config.chain_id, &self.config.addr,
             );
         }
 
-        Ok(msg.into())
+        Ok(Response::signed(
+            msg,
+            signed.signature.0,
+            signed.extension_signature.map(|sig| sig.0),
+        ))
     }
 
     /// Sign a raw (non-consensus) message.
@@ -334,14 +336,9 @@ impl Session {
                 panic!("chain '{}' missing from registry!", self.config.chain_id);
             });
 
-        let pub_key = match chain.keyring.default_pubkey()? {
-            CometbftKey::AccountKey(pk) => pk,
-            CometbftKey::ConsensusKey(pk) => pk,
-        };
-
         Ok(Response::PublicKey(
-            proto::privval::v1beta1::PubKeyResponse {
-                pub_key: Some(pub_key.into()),
+            proto::privval::pubkey::PubKeyResponse {
+                pub_key: Some(chain.keyring.default_pubkey()?.to_proto()),
                 error: None,
             },
         ))

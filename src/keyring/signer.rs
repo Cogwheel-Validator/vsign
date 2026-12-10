@@ -1,14 +1,11 @@
-//! Ed25519 consensus signers
-
-pub use ed25519::Signature;
+//! Consensus signers: whichever key type the signer plugin holds
 
 use crate::{
     chain::state::SignerMark,
     error::{Error, ErrorKind::*},
-    keyring::SigningProvider,
+    keyring::{ConsensusPublicKey, SigningProvider},
     proto::privval::celestia::SignRawBytesRequest,
 };
-use cometbft::CometbftKey;
 use prost::Message;
 use std::sync::Arc;
 
@@ -22,6 +19,17 @@ pub fn raw_bytes_sign_bytes(req: &SignRawBytesRequest) -> Vec<u8> {
     req.encode_length_delimited(&mut bytes)
         .expect("encoding into a Vec can't fail");
     bytes
+}
+
+/// A signature: 64 bytes for Ed25519, 3309 for ML-DSA-65
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Signature(pub Vec<u8>);
+
+impl Signature {
+    /// The signature bytes
+    pub fn to_vec(&self) -> Vec<u8> {
+        self.0.clone()
+    }
 }
 
 /// The result of signing a consensus message
@@ -63,7 +71,7 @@ pub trait ConsensusSigner: Send + Sync {
 #[derive(Clone)]
 pub struct Signer {
     provider: SigningProvider,
-    public_key: CometbftKey,
+    public_key: ConsensusPublicKey,
     signer: Arc<dyn ConsensusSigner>,
 }
 
@@ -71,7 +79,7 @@ impl Signer {
     /// Create a new signer
     pub fn new(
         provider: SigningProvider,
-        public_key: CometbftKey,
+        public_key: ConsensusPublicKey,
         signer: Arc<dyn ConsensusSigner>,
     ) -> Self {
         Self {
@@ -81,9 +89,9 @@ impl Signer {
         }
     }
 
-    /// Get the CometBFT public key for this signer
-    pub fn public_key(&self) -> CometbftKey {
-        self.public_key
+    /// The consensus public key
+    pub fn public_key(&self) -> &ConsensusPublicKey {
+        &self.public_key
     }
 
     /// Get the provider for this signer

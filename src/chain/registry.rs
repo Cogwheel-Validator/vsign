@@ -21,7 +21,7 @@ impl Registry {
     pub fn add_consensus_key(
         &mut self,
         chain_id: &Id,
-        signer: keyring::ed25519::Signer,
+        signer: keyring::signer::Signer,
     ) -> Result<(), Error> {
         let chain = self.0.get_mut(chain_id).ok_or_else(|| {
             format_err!(
@@ -32,7 +32,7 @@ impl Registry {
             )
         })?;
 
-        chain.keyring.add_ed25519(signer)
+        chain.keyring.add_consensus_key(signer)
     }
 
     /// Register a `Chain` with the registry

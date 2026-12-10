@@ -209,32 +209,6 @@ impl ConsensusMsg {
             _ => Err(mismatch()),
         }
     }
-
-    /// Add a consensus signature to this message.
-    pub fn add_consensus_signature(&mut self, signature: impl Into<cometbft::Signature>) {
-        match self {
-            ConsensusMsg::Proposal(proposal) => {
-                proposal.signature = Some(signature.into());
-            }
-            ConsensusMsg::Vote(vote) => {
-                vote.signature = Some(signature.into());
-            }
-        }
-    }
-
-    /// Add an extension signature to this message.
-    pub fn add_extension_signature(
-        &mut self,
-        signature: impl Into<cometbft::Signature>,
-    ) -> Result<(), Error> {
-        match self {
-            ConsensusMsg::Vote(vote) => {
-                vote.extension_signature = Some(signature.into());
-                Ok(())
-            }
-            _ => Err(Error::invalid_message_type()),
-        }
-    }
 }
 
 impl From<Proposal> for ConsensusMsg {

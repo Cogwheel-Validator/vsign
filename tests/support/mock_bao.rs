@@ -1,10 +1,11 @@
 //! A stand-in for OpenBao with the vsign signer plugin, for the integration tests.
 //!
-//! It serves one key, `val`, signed with the given Ed25519 key, and follows the plugin's
+//! It serves one key, `val`, of either type the plugin has (Ed25519 or ML-DSA-65), and follows the plugin's
 //! answers closely enough for vsignd: a repeat of the last message is `reused` with the same
 //! `seq`, anything else moves `seq` up by one. It does not enforce double-sign rules: the
 //! plugin's own tests (Go) and `plugin/scripts/integration.sh` cover those.
 
+use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use ed25519_dalek::Signer as _;
 use serde_json::{Value, json};
@@ -15,10 +16,49 @@ use std::{
     thread,
 };
 use vsign::{
-    keyring::ed25519::raw_bytes_sign_bytes, proto::privval::celestia::SignRawBytesRequest,
+    keyring::{ConsensusPublicKey, signer::raw_bytes_sign_bytes},
+    proto::privval::celestia::SignRawBytesRequest,
 };
 
 pub const GENERATION: &str = "gen-1";
+
+/// The consensus key the mock plugin holds
+#[derive(Clone)]
+pub enum TestKey {
+    Ed25519(ed25519_dalek::SigningKey),
+    /// The 32-byte seed of an ML-DSA-65 key
+    MlDsa65([u8; 32]),
+}
+
+impl TestKey {
+    fn ml_dsa(seed: &[u8; 32]) -> PqdsaKeyPair {
+        PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, seed).unwrap()
+    }
+
+    pub fn type_name(&self) -> &'static str {
+        self.public_key().type_name()
+    }
+
+    pub fn public_key(&self) -> ConsensusPublicKey {
+        match self {
+            Self::Ed25519(key) => ConsensusPublicKey::Ed25519(*key.verifying_key().as_bytes()),
+            Self::MlDsa65(seed) => {
+                ConsensusPublicKey::MlDsa65(Self::ml_dsa(seed).public_key().as_ref().to_vec())
+            }
+        }
+    }
+
+    pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Ed25519(key) => key.sign(msg).to_bytes().to_vec(),
+            Self::MlDsa65(seed) => {
+                let mut sig = vec![0; 3309];
+                Self::ml_dsa(seed).sign(msg, &mut sig).unwrap();
+                sig
+            }
+        }
+    }
+}
 
 pub struct MockBao {
     pub addr: String,
@@ -31,7 +71,7 @@ struct Plugin {
 }
 
 impl MockBao {
-    pub fn start(key: ed25519_dalek::SigningKey, chain_id: &str) -> Self {
+    pub fn start(key: TestKey, chain_id: &str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = format!("http://{}", listener.local_addr().unwrap());
         let plugin = Arc::new(Mutex::new(Plugin::default()));
@@ -58,7 +98,7 @@ impl MockBao {
 }
 
 fn answer(
-    key: &ed25519_dalek::SigningKey,
+    key: &TestKey,
     chain_id: &str,
     plugin: &Mutex<Plugin>,
     method: &str,
@@ -66,7 +106,7 @@ fn answer(
     body: &Value,
 ) -> (u16, Value) {
     let mut plugin = plugin.lock().unwrap();
-    let sign = |msg: &[u8]| BASE64.encode(key.sign(msg).to_bytes());
+    let sign = |msg: &[u8]| BASE64.encode(key.sign(msg));
     let decode = |field: &str| {
         BASE64
             .decode(body[field].as_str().unwrap_or_default())
@@ -77,8 +117,8 @@ fn answer(
         ("GET", "/v1/sys/seal-status") => (200, json!({ "sealed": false, "version": "2.7.3" })),
         ("GET", "/v1/signer/keys/val") => (
             200,
-            json!({ "data": { "type": "ed25519", "chain_id": chain_id,
-                "public_key": BASE64.encode(key.verifying_key().as_bytes()) }}),
+            json!({ "data": { "type": key.type_name(), "chain_id": chain_id,
+                "public_key": BASE64.encode(key.public_key().as_bytes()) }}),
         ),
         ("GET", p) if p == format!("/v1/signer/state/{chain_id}") => (
             200,

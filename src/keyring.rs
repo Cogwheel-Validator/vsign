@@ -1,13 +1,15 @@
 //! Signing keyring: the consensus key of a chain
 
-pub mod ed25519;
 pub mod format;
 pub mod providers;
+pub mod public_key;
+pub mod signer;
 
 pub use self::{
-    ed25519::{ConsensusSignature, Signature},
     format::Format,
     providers::SigningProvider,
+    public_key::ConsensusPublicKey,
+    signer::{ConsensusSignature, Signature},
 };
 use crate::{
     chain,
@@ -16,12 +18,11 @@ use crate::{
     prelude::*,
     proto::privval::celestia::SignRawBytesRequest,
 };
-use cometbft::CometbftKey;
 
 /// Signing keyring of a chain. It holds at most one consensus key.
 pub struct KeyRing {
     /// The consensus key, once a provider has added it
-    consensus_key: Option<ed25519::Signer>,
+    consensus_key: Option<signer::Signer>,
 
     /// Formatting configuration when displaying keys (e.g. bech32)
     format: Format,
@@ -37,7 +38,7 @@ impl KeyRing {
     }
 
     /// Add the consensus key. A chain takes exactly one.
-    pub fn add_ed25519(&mut self, signer: ed25519::Signer) -> Result<(), Error> {
+    pub fn add_consensus_key(&mut self, signer: signer::Signer) -> Result<(), Error> {
         let provider = signer.provider();
 
         // Which key signs a vote must never be ambiguous
@@ -52,8 +53,9 @@ impl KeyRing {
         }
 
         info!(
-            "[keyring:{}] added consensus Ed25519 key: {}",
+            "[keyring:{}] added {} consensus key: {}",
             provider,
+            signer.public_key().type_name(),
             self.format.serialize(signer.public_key())
         );
 
@@ -62,8 +64,8 @@ impl KeyRing {
     }
 
     /// The consensus public key
-    pub fn default_pubkey(&self) -> Result<CometbftKey, Error> {
-        Ok(self.signer()?.public_key())
+    pub fn default_pubkey(&self) -> Result<ConsensusPublicKey, Error> {
+        Ok(self.signer()?.public_key().clone())
     }
 
     /// Sign a vote or proposal, and its vote extension if any, with the consensus key
@@ -80,7 +82,7 @@ impl KeyRing {
         self.signer()?.sign_raw_bytes(req)
     }
 
-    fn signer(&self) -> Result<&ed25519::Signer, Error> {
+    fn signer(&self) -> Result<&signer::Signer, Error> {
         self.consensus_key
             .as_ref()
             .ok_or_else(|| format_err!(InvalidKey, "no consensus key is configured").into())
