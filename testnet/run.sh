@@ -7,7 +7,8 @@
 # Three validators:
 #   node0  plain CometBFT priv_validator_key.json, 70% of the power, so the chain
 #          keeps going whatever the other two do
-#   node1  vsignd + OpenBao + signer plugin, key in the plugin's storage (option A)
+#   node1  vsignd + OpenBao + signer plugin, key in the plugin's storage (option A);
+#          ML-DSA-65 on networks that set NODE1_KEY_TYPE=mldsa65 (simd)
 #   node2  vsignd + OpenBao + signer plugin, key on a SoftHSM token (option B)
 # Each 15%. vsignd talks to its node over a unix socket and to its OpenBao over
 # loopback (it shares the OpenBao container's network), with timeout_ms=400.
@@ -45,6 +46,8 @@ root="$(dirname "$here")"
 [[ -f "$here/networks/$network.env" ]] || { echo "unknown network: $network" >&2; exit 2; }
 # shellcheck source=/dev/null
 source "$here/networks/$network.env"
+# Key type of node1's plugin key: ed25519 unless the network sets mldsa65
+NODE1_KEY_TYPE="${NODE1_KEY_TYPE:-ed25519}"
 
 docker="${DOCKER:-docker}"
 work="$here/.work/$network"
@@ -182,7 +185,7 @@ CFG
     bao "$c" write signer/config pkcs11_lib=softhsm pkcs11_token_label=vsign pkcs11_pin=1234 > /dev/null
     key="$(bao "$c" write -format=json signer/keys/val chain_id="$CHAIN_ID" backend=pkcs11 pkcs11_label=consensus)"
   else
-    key="$(bao "$c" write -format=json signer/keys/val chain_id="$CHAIN_ID")"
+    key="$(bao "$c" write -format=json signer/keys/val chain_id="$CHAIN_ID" type="${3:-ed25519}")"
   fi
   bao "$c" write "signer/init/$CHAIN_ID" min_height=1 > /dev/null
 
@@ -294,7 +297,7 @@ make_genesis() {
     stake=15000000
     [[ $i == 0 ]] && stake=70000000
     pubarg=()
-    [[ $i == 1 ]] && pubarg=(--pubkey "{\"@type\":\"/cosmos.crypto.ed25519.PubKey\",\"key\":\"$pub1\"}")
+    [[ $i == 1 ]] && pubarg=(--pubkey "{\"@type\":\"$(type_url "$NODE1_KEY_TYPE")\",\"key\":\"$pub1\"}")
     [[ $i == 2 ]] && pubarg=(--pubkey "{\"@type\":\"/cosmos.crypto.ed25519.PubKey\",\"key\":\"$pub2\"}")
     # One file each: gentx names its file after the home's node ID
     chain genesis gentx "val$i" "$stake$bond" --chain-id "$CHAIN_ID" --moniker "node$i" \
@@ -305,6 +308,10 @@ make_genesis() {
 
   # Nobody is jailed for downtime within a run
   jq '.app_state.slashing.params.signed_blocks_window = "100000"' "$g" > "$g.tmp" && mv "$g.tmp" "$g"
+  # ML-DSA-65 validators have to be allowed by the consensus params
+  if [[ "$NODE1_KEY_TYPE" == mldsa65 ]]; then
+    jq '.consensus.params.validator.pub_key_types = ["ed25519", "ml_dsa_65"]' "$g" > "$g.tmp" && mv "$g.tmp" "$g"
+  fi
   chain genesis validate --home /w/node0 > /dev/null 2>&1 || chain genesis validate-genesis --home /w/node0 > /dev/null
 
   local peers="" id
@@ -329,6 +336,13 @@ make_genesis() {
     [[ -z "$MIN_GAS_PRICES" ]] || set_toml "$work/$n/config/app.toml" minimum-gas-prices "\"$MIN_GAS_PRICES\""
   done
   # The duplicates are the same validators as node1/node2, on other machines
+}
+
+type_url() { # protobuf type URL of a validator key type
+  case "$1" in
+    mldsa65) echo /cosmos.crypto.mldsa65.PubKey ;;
+    *) echo /cosmos.crypto.ed25519.PubKey ;;
+  esac
 }
 
 # ---------------------------------------------------------------- run
@@ -389,13 +403,13 @@ main() {
   rm -rf "$work"
   mkdir -p "$work"
   trap on_exit EXIT
-  log "network $network ($CHAIN_ID), $minutes minutes, chaos $([[ $chaos == 1 ]] && echo on || echo off)"
+  log "network $network ($CHAIN_ID), node1 key $NODE1_KEY_TYPE, $minutes minutes, chaos $([[ $chaos == 1 ]] && echo on || echo off)"
 
   [[ $build == 1 ]] && build_images
   "$docker" network create "$net" > /dev/null
 
   log "setting up OpenBao: bao1 (key in storage), bao2 (key on SoftHSM)"
-  setup_bao bao1 stored > "$work/pub1"
+  setup_bao bao1 stored "$NODE1_KEY_TYPE" > "$work/pub1"
   setup_bao bao2 pkcs11 > "$work/pub2"
   make_genesis "$(cat "$work/pub1")" "$(cat "$work/pub2")"
 
