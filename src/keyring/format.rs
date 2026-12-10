@@ -8,10 +8,8 @@ use serde::{Deserialize, Serialize};
 const ED25519_TYPE_URL: &str = "/cosmos.crypto.ed25519.PubKey";
 
 /// Options for how keys for this chain are represented
-///
-/// Older configurations also set `account_key_prefix` for `bech32`; it is ignored.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(tag = "type")]
+#[serde(tag = "type", deny_unknown_fields)]
 pub enum Format {
     /// Bech32 with the given prefix
     #[serde(rename = "bech32")]
@@ -75,7 +73,6 @@ mod tests {
     fn formats_consensus_keys() {
         let format: Format = toml::from_str(
             r#"type = "bech32"
-               account_key_prefix = "cosmospub"
                consensus_key_prefix = "cosmosvalconspub""#,
         )
         .unwrap();
@@ -84,5 +81,16 @@ mod tests {
         let json = Format::CosmosJson.serialize(key());
         assert!(json.contains(ED25519_TYPE_URL) && json.contains(&BASE64.encode([0x42; 32])));
         assert_eq!(Format::Hex.serialize(key()).len(), 64);
+    }
+
+    #[test]
+    fn account_key_prefix_is_refused() {
+        let err = toml::from_str::<Format>(
+            r#"type = "bech32"
+               account_key_prefix = "cosmospub"
+               consensus_key_prefix = "cosmosvalconspub""#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("account_key_prefix"), "{err}");
     }
 }

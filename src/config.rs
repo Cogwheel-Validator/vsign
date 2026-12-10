@@ -79,6 +79,13 @@ mod tests {
     }
 
     #[test]
+    fn example_config_parses() {
+        let config = KmsConfig::parse_toml(include_str!("../vsign.toml.example")).unwrap();
+        assert_eq!(config.chain.len(), 1);
+        assert_eq!(config.providers.openbao[0].signing_keys.len(), 1);
+    }
+
+    #[test]
     fn tcp_validators_need_a_peer_id_or_an_explicit_opt_out() {
         let err = config("tcp://127.0.0.1:26659", "").err().unwrap();
         assert!(err.contains("allow_unverified_peer"), "{err}");

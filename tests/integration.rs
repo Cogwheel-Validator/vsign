@@ -520,7 +520,7 @@ fn live_signer_plugin_through_vsignd() {
             r#"
             [[chain]]
             id = "{chain_id}"
-            key_format = {{ type = "bech32", account_key_prefix = "cosmospub", consensus_key_prefix = "cosmosvalconspub" }}
+            key_format = {{ type = "bech32", consensus_key_prefix = "cosmosvalconspub" }}
             state_file = "{}"
 
             [[validator]]
