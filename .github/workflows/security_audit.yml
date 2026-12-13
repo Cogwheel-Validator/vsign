@@ -5,8 +5,8 @@ on:
       - .github/workflows/security_audit.yml
       - '**/Cargo.lock'
   push:
-    branches: master
-    paths: '**/Cargo.lock'
+    branches: [master]
+    paths: ['**/Cargo.lock']
   schedule:
     - cron: "0 0 * * *"
 
@@ -15,7 +15,7 @@ jobs:
     name: Security Audit Workspace
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: rustsec/audit-check@v2
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}

@@ -12,7 +12,9 @@ on:
         type: boolean
         default: true
   schedule:
-    - cron: "0 3 * * 1" # Mondays
+    # Every day 2 times a day, then after enough testing we can run the testnet on a weekly basis
+    - cron: "0 6 * * *"
+    - cron: "0 18 * * *"
 
 concurrency:
   group: testnet-${{ github.ref }}
@@ -33,7 +35,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Run the testnet
         run: testnet/run.sh "$NETWORK" --minutes "$MINUTES" $CHAOS
         env:
@@ -50,7 +52,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
         env:
           NETWORK: ${{ matrix.network }}
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
         if: always()
         with:
           name: testnet-${{ matrix.network }}
