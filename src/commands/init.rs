@@ -38,6 +38,10 @@ pub struct InitCommand {
     #[arg(short = 'n', long = "networks")]
     networks: Option<String>,
 
+    /// Replace an existing configuration file. An existing identity key is always kept.
+    #[arg(short = 'f', long = "force")]
+    force: bool,
+
     /// path where config files should be generated
     output_paths: Vec<PathBuf>,
 }
@@ -94,6 +98,13 @@ impl Runnable for InitCommand {
         set_permissions(&secrets_dir, SECRETS_DIR_PERMISSIONS);
 
         let config_path = kms_home.join(CONFIG_FILE_NAME);
+        if !self.force && fs::symlink_metadata(&config_path).is_ok() {
+            abort!(
+                "`{}` already exists: refusing to replace it (pass --force to overwrite)",
+                config_path.display()
+            );
+        }
+
         let config_toml = ConfigBuilder::new(&kms_home, &networks).generate();
 
         fs::write(&config_path, config_toml).unwrap_or_else(|e| {

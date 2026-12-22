@@ -214,6 +214,43 @@ impl From<cometbft_proto::Error> for Error {
 
 impl From<chain::state::StateError> for Error {
     fn from(other: chain::state::StateError) -> Self {
-        ErrorKind::DoubleSign.context(other).into()
+        use chain::state::StateErrorKind;
+
+        // Only a conflict with what was already signed is a double sign. A failed write is a
+        // disk fault, and reporting it as an attempted double sign sends operators the wrong way.
+        let kind = match other.kind() {
+            StateErrorKind::DoubleSign
+            | StateErrorKind::HeightRegression
+            | StateErrorKind::RoundRegression
+            | StateErrorKind::StepRegression => ErrorKind::DoubleSign,
+            StateErrorKind::HeightJump => ErrorKind::InvalidMessageError,
+            StateErrorKind::SyncError => ErrorKind::IoError,
+        };
+
+        kind.context(other).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, ErrorKind};
+    use crate::chain::state::{StateError, StateErrorKind};
+
+    fn kind_of(kind: StateErrorKind) -> ErrorKind {
+        *Error::from(StateError::from(kind)).kind()
+    }
+
+    #[test]
+    fn state_errors_keep_their_meaning() {
+        assert_eq!(kind_of(StateErrorKind::DoubleSign), ErrorKind::DoubleSign);
+        assert_eq!(
+            kind_of(StateErrorKind::HeightRegression),
+            ErrorKind::DoubleSign
+        );
+        assert_eq!(kind_of(StateErrorKind::SyncError), ErrorKind::IoError);
+        assert_eq!(
+            kind_of(StateErrorKind::HeightJump),
+            ErrorKind::InvalidMessageError
+        );
     }
 }

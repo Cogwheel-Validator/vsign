@@ -225,21 +225,23 @@ impl State {
             );
         }
 
-        self.consensus_state = consensus::State {
+        let new_state = consensus::State {
             height: block::Height::try_from(height)
                 .map_err(|e| format_err!(ConfigError, "invalid height {}: {}", height, e))?,
             ..Default::default()
         };
 
-        self.sync_to_disk().map_err(|e| {
-            format_err!(
-                IoError,
-                "error writing state to {}: {}",
-                self.state_file_path.display(),
-                e
-            )
-            .into()
-        })
+        self.write_file(&new_state, self.signer_mark.as_ref())
+            .map_err(|e| {
+                format_err!(
+                    IoError,
+                    "error writing state to {}: {}",
+                    self.state_file_path.display(),
+                    e
+                )
+            })?;
+        self.consensus_state = new_state;
+        Ok(())
     }
 
     /// Borrow the current consensus state
@@ -258,16 +260,17 @@ impl State {
             return Ok(());
         }
 
+        self.write_file(&self.consensus_state, Some(&mark))
+            .map_err(|e| {
+                format_err!(
+                    IoError,
+                    "error writing state to {}: {}",
+                    self.state_file_path.display(),
+                    e
+                )
+            })?;
         self.signer_mark = Some(mark);
-        self.sync_to_disk().map_err(|e| {
-            format_err!(
-                IoError,
-                "error writing state to {}: {}",
-                self.state_file_path.display(),
-                e
-            )
-            .into()
-        })
+        Ok(())
     }
 
     /// Check and update the chain's height, round, and step
@@ -339,65 +342,106 @@ impl State {
             }
         }
 
+        self.write_file(&new_state, self.signer_mark.as_ref())
+            .map_err(|e| {
+                format_err!(
+                    StateErrorKind::SyncError,
+                    "error writing state to {}: {}",
+                    self.state_file_path.display(),
+                    e
+                )
+            })?;
         self.consensus_state = new_state;
-
-        self.sync_to_disk().map_err(|e| {
-            format_err!(
-                StateErrorKind::SyncError,
-                "error writing state to {}: {}",
-                self.state_file_path.display(),
-                e
-            )
-        })?;
         Ok(())
     }
 
-    /// Update the internal state from the output from a hook command
-    pub fn update_from_hook_output(&mut self, output: hook::Output) -> Result<(), StateError> {
+    /// Update the state from the output of a hook command.
+    ///
+    /// A higher height from the hook is written to disk before it is used. A height more than
+    /// [`hook::BLOCK_HEIGHT_SANITY_LIMIT`] above the state is refused when `fail_closed` is
+    /// set, and only logged otherwise.
+    pub fn update_from_hook_output(
+        &mut self,
+        output: hook::Output,
+        fail_closed: bool,
+    ) -> Result<(), Error> {
         let hook_height = output.latest_block_height.value();
         let last_height = self.consensus_state.height.value();
 
-        if hook_height > last_height {
-            let delta = hook_height - last_height;
-
-            if delta < hook::BLOCK_HEIGHT_SANITY_LIMIT {
-                let new_state = consensus::State {
-                    height: output.latest_block_height,
-                    ..Default::default()
-                };
-                self.consensus_state = new_state;
-
-                info!("updated block height from hook: {}", hook_height);
-            } else {
-                warn!(
-                    "hook block height more than sanity limit: {} (delta: {}, max: {})",
-                    output.latest_block_height,
-                    delta,
-                    hook::BLOCK_HEIGHT_SANITY_LIMIT
-                );
-            }
-        } else {
+        if hook_height <= last_height {
             warn!(
                 "hook block height less than current? current: {}, hook: {}",
                 last_height, hook_height
             );
+            return Ok(());
         }
 
+        let delta = hook_height - last_height;
+        if delta >= hook::BLOCK_HEIGHT_SANITY_LIMIT {
+            if fail_closed {
+                fail!(
+                    HookError,
+                    "hook block height {} is {} above the state's {} (limit {}). If the chain \
+                     really is there, raise the state with `vsignd state raise-height`",
+                    hook_height,
+                    delta,
+                    last_height,
+                    hook::BLOCK_HEIGHT_SANITY_LIMIT
+                );
+            }
+
+            warn!(
+                "hook block height more than sanity limit: {} (delta: {}, max: {})",
+                hook_height,
+                delta,
+                hook::BLOCK_HEIGHT_SANITY_LIMIT
+            );
+            return Ok(());
+        }
+
+        let new_state = consensus::State {
+            height: output.latest_block_height,
+            ..Default::default()
+        };
+        self.write_file(&new_state, self.signer_mark.as_ref())
+            .map_err(|e| {
+                format_err!(
+                    IoError,
+                    "error writing state to {}: {}",
+                    self.state_file_path.display(),
+                    e
+                )
+            })?;
+        self.consensus_state = new_state;
+
+        info!("updated block height from hook: {}", hook_height);
         Ok(())
     }
 
     /// Sync the current state to disk
     fn sync_to_disk(&self) -> io::Result<()> {
+        self.write_file(&self.consensus_state, self.signer_mark.as_ref())
+    }
+
+    /// Write the given state to disk.
+    ///
+    /// Callers that change the state write the new one with this first and update `self` only
+    /// once it is on disk, so the in-memory guard never claims more than the file records.
+    fn write_file(
+        &self,
+        consensus_state: &consensus::State,
+        signer_mark: Option<&SignerMark>,
+    ) -> io::Result<()> {
         debug!(
             "writing new consensus state to {}: {:?}",
             self.state_file_path.display(),
-            &self.consensus_state
+            consensus_state
         );
 
         let json = serde_json::to_string(&StateFile {
-            consensus_state: self.consensus_state.clone(),
+            consensus_state: consensus_state.clone(),
             chain_id: Some(self.chain_id.to_string()),
-            signer: self.signer_mark.clone(),
+            signer: signer_mark.cloned(),
         })?;
 
         let state_file_dir = match self.state_file_path.parent() {
@@ -444,6 +488,15 @@ mod tests {
     ///
     /// Every test gets a separate directory, so tests don't share a lock and can run in
     /// parallel. The returned `TempDir` must outlive the `State`.
+    /// Hook tests spawn processes, and a child holds copies of this process's open files until
+    /// it execs, lock files included. A test that drops a state and opens it again can then find
+    /// the lock still taken. Tests on both sides hold this guard to keep them apart.
+    static SPAWN_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub(super) fn spawn_guard() -> std::sync::MutexGuard<'static, ()> {
+        SPAWN_GUARD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn test_state(consensus_state: consensus::State) -> (tempfile::TempDir, State) {
         let dir = tempfile::tempdir().unwrap();
         let state_file_path = dir.path().join("priv_validator_state.json");
@@ -550,6 +603,7 @@ mod tests {
 
     #[test]
     fn signer_mark_round_trips_and_old_files_still_load() {
+        let _guard = spawn_guard();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("priv_validator_state.json");
 
@@ -592,6 +646,7 @@ mod tests {
 
     #[test]
     fn second_load_fails_while_locked() {
+        let _guard = spawn_guard();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("priv_validator_state.json");
 
@@ -608,6 +663,7 @@ mod tests {
 
     #[test]
     fn lock_released_on_drop() {
+        let _guard = spawn_guard();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("priv_validator_state.json");
 
@@ -617,6 +673,7 @@ mod tests {
 
     #[test]
     fn lock_survives_state_file_replacement() {
+        let _guard = spawn_guard();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("priv_validator_state.json");
 
@@ -629,6 +686,7 @@ mod tests {
 
     #[test]
     fn missing_state_file_is_an_error() {
+        let _guard = spawn_guard();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("priv_validator_state.json");
 
@@ -639,6 +697,7 @@ mod tests {
 
     #[test]
     fn create_refuses_to_replace_a_state_file() {
+        let _guard = spawn_guard();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("priv_validator_state.json");
 
@@ -652,6 +711,7 @@ mod tests {
 
     #[test]
     fn state_file_of_another_chain_is_refused() {
+        let _guard = spawn_guard();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("priv_validator_state.json");
 
@@ -662,6 +722,7 @@ mod tests {
 
     #[test]
     fn height_jumps_are_bounded() {
+        let _guard = spawn_guard();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("priv_validator_state.json");
         let mut state = State::create(&path, &chain(), 100).unwrap();
@@ -685,5 +746,68 @@ mod tests {
         state
             .update_consensus_state(state!(5001, 0, 0, None))
             .unwrap();
+    }
+
+    fn hook_output(height: u32) -> hook::Output {
+        hook::Output {
+            latest_block_height: block::Height::from(height),
+        }
+    }
+
+    #[test]
+    fn hook_height_is_written_to_disk() {
+        let _guard = spawn_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("priv_validator_state.json");
+        let mut state = State::create(&path, &chain(), 100).unwrap();
+
+        state
+            .update_from_hook_output(hook_output(500), true)
+            .unwrap();
+        assert_eq!(state.consensus_state().height.value(), 500);
+        drop(state);
+
+        let state = State::open(&path, &chain()).unwrap();
+        assert_eq!(state.consensus_state().height.value(), 500);
+    }
+
+    #[test]
+    fn hook_height_past_the_sanity_limit_fails_closed() {
+        let (_dir, mut state) = test_state(state!(100, 0, 0, None));
+        let far = 100 + hook::BLOCK_HEIGHT_SANITY_LIMIT as u32;
+
+        let err = state
+            .update_from_hook_output(hook_output(far), true)
+            .unwrap_err();
+        assert_eq!(*err.kind(), HookError);
+        assert_eq!(state.consensus_state().height.value(), 100);
+
+        // Failing open only logs, and keeps the state
+        state
+            .update_from_hook_output(hook_output(far), false)
+            .unwrap();
+        assert_eq!(state.consensus_state().height.value(), 100);
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_state_unchanged() {
+        let (dir, mut state) = test_state(state!(100, 0, 0, None));
+        fs::remove_dir_all(dir.path()).unwrap();
+
+        let err = state
+            .update_consensus_state(state!(101, 0, 0, None))
+            .unwrap_err();
+        assert_eq!(err.kind(), StateErrorKind::SyncError);
+        assert_eq!(state.consensus_state().height.value(), 100);
+
+        assert!(state.raise_height(200).is_err());
+        assert_eq!(state.consensus_state().height.value(), 100);
+
+        let mark = SignerMark {
+            generation: "g".into(),
+            seq: 1,
+        };
+        assert!(state.set_signer_mark(mark).is_err());
+        assert!(state.signer_mark().is_none());
     }
 }

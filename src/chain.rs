@@ -39,12 +39,16 @@ pub struct Chain {
 impl Chain {
     /// Attempt to create a `Chain` state from the given configuration
     pub fn from_config(config: &ChainConfig) -> Result<Chain, Error> {
+        if let Some(warning) = config.key_format.warning() {
+            warn!("chain {}: {}", config.id, warning);
+        }
+
         let mut state = State::open(&config.state_file, &config.id)?;
         state.set_max_height_jump(config.max_height_jump);
 
         if let Some(ref hook) = config.state_hook {
             match state::hook::run(hook) {
-                Ok(hook_output) => state.update_from_hook_output(hook_output)?,
+                Ok(hook_output) => state.update_from_hook_output(hook_output, hook.fail_closed)?,
                 Err(e) => {
                     if hook.fail_closed {
                         return Err(e);

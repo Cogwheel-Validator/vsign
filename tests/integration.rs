@@ -40,9 +40,16 @@ const CHAIN_ID: &str = "test_chain_id";
 /// A private copy (mode 0600) of a key in `tests/support`: vsign refuses key files that other
 /// users can read, and git does not keep file modes.
 fn private_key_copy(path: &str) -> String {
-    use std::{os::unix::fs::PermissionsExt, sync::OnceLock};
+    use std::{
+        os::unix::fs::PermissionsExt,
+        sync::{Mutex, OnceLock},
+    };
     static DIR: OnceLock<TempDir> = OnceLock::new();
+    // Tests run in parallel, and `fs::copy` carries the source's 0644 over: two tests copying
+    // through the same temporary path could rename a copy that is not yet private into place
+    static COPYING: Mutex<()> = Mutex::new(());
 
+    let _copying = COPYING.lock().unwrap_or_else(|e| e.into_inner());
     let dir = DIR.get_or_init(|| TempDir::new().unwrap());
     let copy = dir
         .path()

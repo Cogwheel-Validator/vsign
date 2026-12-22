@@ -59,7 +59,11 @@ impl Request {
             Some(proto::privval::message::Sum::PingRequest(_)) => {
                 return Ok(Request::PingRequest);
             }
-            _ => fail!(ErrorKind::ProtocolError, "invalid RPC message: {:?}", msg),
+            other => fail!(
+                ErrorKind::ProtocolError,
+                "invalid RPC message: {}",
+                describe_message(other.as_ref())
+            ),
         };
 
         ensure!(
@@ -168,5 +172,27 @@ impl Response {
                 })
             }
         }
+    }
+}
+
+/// Name a privval message for logs and errors.
+///
+/// Only the type: the payload comes from the peer, and pasting it into logs would let the peer
+/// fill them with whatever it sends.
+fn describe_message(sum: Option<&proto::privval::message::Sum>) -> &'static str {
+    use proto::privval::message::Sum;
+
+    match sum {
+        None => "empty message",
+        Some(Sum::PubKeyRequest(_)) => "PubKeyRequest",
+        Some(Sum::PubKeyResponse(_)) => "PubKeyResponse",
+        Some(Sum::SignVoteRequest(_)) => "SignVoteRequest without a vote",
+        Some(Sum::SignedVoteResponse(_)) => "SignedVoteResponse",
+        Some(Sum::SignProposalRequest(_)) => "SignProposalRequest without a proposal",
+        Some(Sum::SignedProposalResponse(_)) => "SignedProposalResponse",
+        Some(Sum::PingRequest(_)) => "PingRequest",
+        Some(Sum::PingResponse(_)) => "PingResponse",
+        Some(Sum::SignRawBytesRequest(_)) => "SignRawBytesRequest",
+        Some(Sum::SignedRawBytesResponse(_)) => "SignedRawBytesResponse",
     }
 }

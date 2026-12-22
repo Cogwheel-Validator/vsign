@@ -84,8 +84,8 @@ fn main_loop(config: ValidatorConfig) -> Result<(), Error> {
             return Ok(());
         };
 
-        // `PoisonError` is unrecoverable
-        if *e.kind() == ErrorKind::PoisonError {
+        // A poisoned lock is unrecoverable, and a config error comes back on every retry
+        if matches!(*e.kind(), ErrorKind::PoisonError | ErrorKind::ConfigError) {
             error!("[{}@{}] FATAL -- {}", &config.chain_id, &config.addr, e);
             return Err(e);
         }

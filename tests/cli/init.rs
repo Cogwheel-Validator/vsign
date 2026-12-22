@@ -40,3 +40,44 @@ fn test_command() {
         &networks
     )
 }
+
+#[test]
+fn init_keeps_an_existing_config_unless_forced() {
+    let parent_dir = tempfile::tempdir().unwrap();
+    let output_dir = parent_dir.path().join("vsignd");
+    let config_path = output_dir.join("vsign.toml");
+    let key_path = output_dir.join("secrets").join("kms-identity.key");
+
+    assert!(
+        cli::run([OsStr::new("init"), output_dir.as_os_str()])
+            .status
+            .success()
+    );
+    let key = fs::read(&key_path).unwrap();
+
+    fs::write(&config_path, "# edited by the operator\n").unwrap();
+    let refused = cli::run([OsStr::new("init"), output_dir.as_os_str()]);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("--force"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&config_path).unwrap(),
+        "# edited by the operator\n"
+    );
+
+    let forced = cli::run([
+        OsStr::new("init"),
+        OsStr::new("--force"),
+        output_dir.as_os_str(),
+    ]);
+    assert!(forced.status.success());
+    KmsConfig::parse_toml(&fs::read_to_string(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        fs::read(&key_path).unwrap(),
+        key,
+        "the identity key must be kept"
+    );
+}

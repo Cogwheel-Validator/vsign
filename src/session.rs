@@ -70,16 +70,19 @@ impl Session {
                 Box::new(conn)
             }
             net::Address::Unix { path } => {
-                if let Some(timeout) = config.timeout {
-                    warn!("timeouts not supported with Unix sockets: {}", timeout);
-                }
-
                 debug!(
                     "{}: Connecting to socket at {}...",
                     &config.chain_id, &config.addr
                 );
 
                 let socket = UnixStream::connect(path)?;
+
+                // Unlike TCP, a Unix socket has no timeout unless one is configured
+                if config.timeout.is_some() {
+                    let timeout = tcp::io_timeout(config.timeout);
+                    socket.set_read_timeout(timeout)?;
+                    socket.set_write_timeout(timeout)?;
+                }
                 let conn = UnixConnection::new(socket);
 
                 info!(

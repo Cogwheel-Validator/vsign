@@ -55,6 +55,15 @@ impl KmsConfig {
                     validator.addr, validator.chain_id
                 ));
             }
+
+            if matches!(validator.addr, net::Address::Tcp { .. }) && validator.secret_key.is_none()
+            {
+                return Err(format!(
+                    "validator `{}` for {}: a `tcp://` address needs `secret_key`, the KMS \
+                     identity key for the encrypted connection",
+                    validator.addr, validator.chain_id
+                ));
+            }
         }
 
         Ok(())
@@ -87,15 +96,28 @@ mod tests {
 
     #[test]
     fn tcp_validators_need_a_peer_id_or_an_explicit_opt_out() {
-        let err = config("tcp://127.0.0.1:26659", "").err().unwrap();
+        const KEY: &str = r#"secret_key = "kms-identity.key""#;
+
+        let err = config("tcp://127.0.0.1:26659", KEY).err().unwrap();
         assert!(err.contains("allow_unverified_peer"), "{err}");
 
-        config("tcp://127.0.0.1:26659", "allow_unverified_peer = true").unwrap();
+        config(
+            "tcp://127.0.0.1:26659",
+            &format!("{KEY}\nallow_unverified_peer = true"),
+        )
+        .unwrap();
         config(
             "tcp://deadbeefdeadbeefdeadbeefdeadbeefdeadbeef@127.0.0.1:26659",
-            "",
+            KEY,
         )
         .unwrap();
         config("unix:///run/vsign/privval.sock", "").unwrap();
+    }
+
+    #[test]
+    fn tcp_validators_need_a_secret_key() {
+        let addr = "tcp://deadbeefdeadbeefdeadbeefdeadbeefdeadbeef@127.0.0.1:26659";
+        let err = config(addr, "").err().unwrap();
+        assert!(err.contains("secret_key"), "{err}");
     }
 }

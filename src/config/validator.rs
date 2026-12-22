@@ -19,7 +19,10 @@ pub struct ValidatorConfig {
     #[serde(default = "reconnect_default")]
     pub reconnect: bool,
 
-    /// Optional timeout value in seconds
+    /// Read and write timeout in seconds; `0` turns it off.
+    ///
+    /// A `tcp://` connection defaults to 10 s, and connecting is always bounded by this (10 s
+    /// when unset or 0). A `unix://` socket has no timeout unless one is set.
     pub timeout: Option<u16>,
 
     /// Path to our Ed25519 identity key (if applicable)
