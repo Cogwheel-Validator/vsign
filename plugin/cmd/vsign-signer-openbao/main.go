@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/openbao/openbao/api/v2"
 	"github.com/openbao/openbao/sdk/v2/framework"
+	"github.com/openbao/openbao/sdk/v2/helper/pluginutil"
 	"github.com/openbao/openbao/sdk/v2/logical"
 	"github.com/openbao/openbao/sdk/v2/plugin"
 
@@ -24,6 +26,16 @@ func main() {
 	if err := harden.Process(); err != nil {
 		os.Stderr.WriteString("vsign-signer: " + err.Error() + "\n")
 		os.Exit(1)
+	}
+	// OpenBao asks for a lock when its own memory is locked, and ServeMultiplex
+	// then takes it, failing if it can't. Otherwise lock anyway where that is
+	// safe. The [WARN] prefix makes go-plugin log the line at warn level.
+	if api.ReadBaoVariable(pluginutil.PluginMlockEnabled) != "true" {
+		if err := harden.LockMemory(); err != nil {
+			os.Stderr.WriteString("[WARN] vsign-signer: not locking memory (" + err.Error() +
+				"): key material may be swapped to disk. Set RLIMIT_MEMLOCK to unlimited for " +
+				"OpenBao (LimitMEMLOCK=infinity in its systemd unit) to fix this\n")
+		}
 	}
 	if err := plugin.ServeMultiplex(&plugin.ServeOpts{BackendFactoryFunc: factory}); err != nil {
 		os.Stderr.WriteString("vsign-signer: " + err.Error() + "\n")
