@@ -6,9 +6,13 @@ pub mod validator;
 
 pub use self::validator::*;
 
-use self::{chain::ChainConfig, provider::ProviderConfig};
+use self::{
+    chain::ChainConfig,
+    provider::{ProviderConfig, openbao::AuthConfig},
+};
 use cometbft_config::net;
 use serde::Deserialize;
+use std::path::Path;
 
 /// Environment variable containing path to config file
 pub const CONFIG_ENV_VAR: &str = "VSIGN_CONFIG_FILE";
@@ -38,6 +42,27 @@ impl KmsConfig {
         let config: Self = toml::from_str(toml).map_err(|e| e.to_string())?;
         config.validate()?;
         Ok(config)
+    }
+
+    /// Make every relative file path relative to `base`, the configuration file's directory
+    pub fn resolve_paths(&mut self, base: &Path) {
+        let state_files = self.chain.iter_mut().map(|chain| &mut chain.state_file);
+        let identity_keys = self
+            .validator
+            .iter_mut()
+            .filter_map(|validator| validator.secret_key.as_mut());
+        let openbao_files = self.providers.openbao.iter_mut().flat_map(|openbao| {
+            let credential = match &mut openbao.auth {
+                AuthConfig::Token { token_file } => token_file,
+                AuthConfig::Approle { secret_id_file, .. } => secret_id_file,
+            };
+            openbao.ca_cert.as_mut().into_iter().chain([credential])
+        });
+
+        for path in state_files.chain(identity_keys).chain(openbao_files) {
+            // `join` keeps an absolute path as it is
+            *path = base.join(&*path);
+        }
     }
 
     /// Checks that serde can't express
@@ -73,6 +98,7 @@ impl KmsConfig {
 #[cfg(test)]
 mod tests {
     use super::KmsConfig;
+    use std::path::Path;
 
     fn config(addr: &str, extra: &str) -> Result<KmsConfig, String> {
         KmsConfig::parse_toml(&format!(
@@ -92,6 +118,45 @@ mod tests {
         let config = KmsConfig::parse_toml(include_str!("../vsign.toml.example")).unwrap();
         assert_eq!(config.chain.len(), 1);
         assert_eq!(config.providers.openbao[0].signing_keys.len(), 1);
+    }
+
+    #[test]
+    fn relative_paths_are_relative_to_the_config_file() {
+        let mut config = KmsConfig::parse_toml(
+            r#"
+            [[chain]]
+            id = "test-1"
+            key_format = { type = "hex" }
+            state_file = "state.json"
+
+            [[validator]]
+            chain_id = "test-1"
+            addr = "unix:///run/privval.sock"
+            secret_key = "secrets/identity.key"
+
+            [[providers.openbao]]
+            addr = "https://bao.example.com"
+            ca_cert = "ca.pem"
+            auth = { method = "approle", role_id = "r", secret_id_file = "secrets/id" }
+
+            [[providers.openbao]]
+            addr = "https://bao.example.com"
+            auth = { method = "token", token_file = "/run/token" }
+            "#,
+        )
+        .unwrap();
+        config.resolve_paths(Path::new("/etc/vsign"));
+
+        let shown = format!("{config:?}");
+        for path in [
+            "/etc/vsign/state.json",
+            "/etc/vsign/secrets/identity.key",
+            "/etc/vsign/ca.pem",
+            "/etc/vsign/secrets/id",
+            "\"/run/token",
+        ] {
+            assert!(shown.contains(path), "{path}: {shown}");
+        }
     }
 
     #[test]

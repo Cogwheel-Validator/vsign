@@ -49,7 +49,7 @@ pub struct InitCommand {
 impl Runnable for InitCommand {
     fn run(&self) {
         if self.output_paths.len() != 1 {
-            eprintln!("Usage: tmkms init [-f] KMS_HOME_PATH");
+            eprintln!("Usage: vsignd init [-f] KMS_HOME_PATH");
             process::exit(1);
         }
 

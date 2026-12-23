@@ -79,7 +79,23 @@ pub fn load_config(config: &KmsConfig) -> Result<(), Error> {
     }
 
     let mut registry = REGISTRY.0.write().unwrap();
-    keyring::load_config(&mut registry, &config.providers)
+    keyring::load_config(&mut registry, &config.providers)?;
+
+    // Without a key a chain would only fail once its validator asks for something
+    for chain in &config.chain {
+        if let Some(chain) = registry.get_chain(&chain.id)
+            && chain.keyring.default_pubkey().is_err()
+        {
+            fail!(
+                ConfigError,
+                "chain `{}` has no signing key: add one to `signing_keys` of a \
+                 [[providers.openbao]] section",
+                chain.id
+            );
+        }
+    }
+
+    Ok(())
 }
 
 /// Every chain needs a state file of its own
@@ -92,8 +108,11 @@ fn check_state_files(config: &KmsConfig) -> Result<(), Error> {
             Some(dir) if !dir.as_os_str().is_empty() => dir,
             _ => std::path::Path::new("."),
         };
-        let path = std::fs::canonicalize(dir)
-            .map(|dir| dir.join(chain.state_file.file_name().unwrap_or_default()))
+        let path = std::fs::canonicalize(&chain.state_file)
+            .or_else(|_| {
+                std::fs::canonicalize(dir)
+                    .map(|dir| dir.join(chain.state_file.file_name().unwrap_or_default()))
+            })
             .unwrap_or_else(|_| chain.state_file.clone());
 
         if let Some(other) = seen.insert(path, &chain.id) {

@@ -8,7 +8,10 @@ use signature::Verifier;
 use std::{
     io::{Cursor, Write},
     net::{TcpListener, TcpStream},
-    os::unix::net::{UnixListener, UnixStream},
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
     process::{Child, Command},
 };
 use tempfile::{NamedTempFile, TempDir};
@@ -194,6 +197,7 @@ fn start_kms(key: &mock_bao::TestKey, validator: &str) -> (TempDir, Child) {
 
     let token = dir.path().join("token");
     std::fs::write(&token, "test-token").unwrap();
+    std::fs::set_permissions(&token, PermissionsExt::from_mode(0o600)).unwrap();
 
     let mut config = NamedTempFile::new_in(dir.path()).unwrap();
     writeln!(
@@ -653,7 +657,7 @@ fn live_signer_plugin_through_vsignd() {
         .unwrap();
     assert!(!refused.status.success());
     let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(stderr.contains("vsign signer adopt"), "{stderr}");
+    assert!(stderr.contains("vsignd signer adopt"), "{stderr}");
 
     let adopted = Command::new(KMS_EXE_PATH)
         .args(["signer", "adopt", "-c", config])

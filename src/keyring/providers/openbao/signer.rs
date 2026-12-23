@@ -29,10 +29,10 @@ pub enum AdoptMode {
     /// Normal start: only continue from a mark that matches the plugin
     Off,
 
-    /// `vsign signer adopt`: take the plugin's state as the local starting point
+    /// `vsignd signer adopt`: take the plugin's state as the local starting point
     Adopt,
 
-    /// `vsign signer adopt --accept-new-generation`: also when the plugin's state was
+    /// `vsignd signer adopt --accept-new-generation`: also when the plugin's state was
     /// re-created or its floor moved
     AdoptNewGeneration,
 }
@@ -64,7 +64,7 @@ pub(super) fn reconcile(
         return match mode {
             AdoptMode::Off => Err(
                 "no signer state is recorded in the local state file. Check that the plugin's \
-                 state is the one you expect, then run `vsign signer adopt`"
+                 state is the one you expect, then run `vsignd signer adopt`"
                     .to_owned(),
             ),
             _ => Ok(None),
@@ -77,7 +77,7 @@ pub(super) fn reconcile(
             _ => Err(format!(
                 "the plugin's signing state has generation `{}`, the local state file has `{}`: \
                  the state was re-created or its floor was moved. Find out why, then run \
-                 `vsign signer adopt --accept-new-generation`",
+                 `vsignd signer adopt --accept-new-generation`",
                 plugin.generation, local.generation
             )),
         };

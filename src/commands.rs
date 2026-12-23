@@ -92,11 +92,7 @@ pub fn load_config(path: Option<&PathBuf>) -> KmsConfig {
 
     // Relative paths are relative to the configuration file, never the working directory
     let base = path.parent().unwrap_or(Path::new(""));
-    for chain in &mut config.chain {
-        if chain.state_file.is_relative() {
-            chain.state_file = base.join(&chain.state_file);
-        }
-    }
+    config.resolve_paths(base);
 
     config
 }

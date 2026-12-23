@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use std::{
     error::Error as StdError,
     fs,
+    os::unix::fs::PermissionsExt,
     path::Path,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
@@ -28,7 +29,7 @@ use ureq::{
     tls::{Certificate, PemItem, RootCerts, TlsConfig, parse_pem},
 };
 use url::{Host, Url};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 type BoxError = Box<dyn StdError + Send + Sync>;
 
@@ -72,14 +73,24 @@ struct OpenBaoClient {
     token: Mutex<Zeroizing<String>>,
     /// Overall time a request may take, re-logins and the retry included
     timeout: Duration,
-    /// When the last AppRole login happened, to limit re-logins
-    last_login: Mutex<Option<Instant>>,
-    min_relogin_interval: Duration,
+    /// Set after an AppRole login while another one would not help, to limit re-logins
+    login_pause: Mutex<Option<LoginPause>>,
 }
 
 /// After an AppRole login, don't log in again for this long if the server keeps rejecting
 /// the token: a policy problem would otherwise create a new token for every vote.
 const MIN_RELOGIN_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Wait this long after a login that timed out: it may still have created a token. Kept short,
+/// because every vote until then is missed.
+const LOGIN_TIMEOUT_PAUSE: Duration = Duration::from_millis(500);
+
+/// No AppRole login before `until`
+struct LoginPause {
+    until: Instant,
+    /// What happened to the last login, and what to look at
+    reason: String,
+}
 
 /// Retry a failed request once only if at least this much of its deadline is left
 const MIN_RETRY_BUDGET: Duration = Duration::from_millis(50);
@@ -153,6 +164,14 @@ impl OpenBaoClient {
 
         let mount = validate_path(&config.mount, "mount", true)?;
 
+        // Only at startup: refusing a re-read later would stop a validator that is signing
+        match &config.auth {
+            AuthConfig::Token { token_file } => check_private(token_file, "token_file")?,
+            AuthConfig::Approle { secret_id_file, .. } => {
+                check_private(secret_id_file, "secret_id_file")?;
+            }
+        }
+
         let auth = match &config.auth {
             AuthConfig::Approle {
                 role_id,
@@ -174,8 +193,7 @@ impl OpenBaoClient {
             auth,
             token: Mutex::new(Zeroizing::new(String::new())),
             timeout: Duration::from_millis(config.timeout_ms),
-            last_login: Mutex::new(None),
-            min_relogin_interval: MIN_RELOGIN_INTERVAL,
+            login_pause: Mutex::new(None),
         };
 
         // Startup isn't time critical: allow for a slow server
@@ -233,25 +251,55 @@ impl OpenBaoClient {
                 secret_id_file,
                 mount,
             } => {
+                if Instant::now() >= deadline {
+                    return Err("no time left for an AppRole login".into());
+                }
+
                 let secret_id = read_secret_file(secret_id_file, "secret_id_file")?;
-                let body = json!({ "role_id": role_id, "secret_id": secret_id.as_str() });
+                let mut body = json!({ "role_id": role_id, "secret_id": secret_id.as_str() });
+                let result = self.send(None, Some(&body), &format!("auth/{mount}/login"), deadline);
+                wipe_string(&mut body["secret_id"]);
+                self.pause_logins(&result);
 
-                *self
-                    .last_login
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+                let (status, resp) = result?;
+                let mut resp = check_status(status, resp)?;
 
-                let (status, resp) =
-                    self.send(None, Some(&body), &format!("auth/{mount}/login"), deadline)?;
-                let resp = check_status(status, resp)?;
-
-                let token = resp["auth"]["client_token"]
-                    .as_str()
-                    .ok_or("AppRole login response has no `auth.client_token`")?;
-
-                Ok(Zeroizing::new(token.to_owned()))
+                match resp["auth"]["client_token"].take() {
+                    Value::String(token) => Ok(Zeroizing::new(token)),
+                    _ => Err("AppRole login response has no `auth.client_token`".into()),
+                }
             }
         }
+    }
+
+    /// Decide from the outcome of a login how long not to try another.
+    ///
+    /// A connection failure or a server error is over as soon as the server is back, so it
+    /// causes no pause: nothing was signed in the meantime, and each vote tries at most twice.
+    fn pause_logins(&self, result: &Result<(u16, Value), Failure>) {
+        let (pause, reason) = match result {
+            Ok((200..300, _)) => (
+                MIN_RELOGIN_INTERVAL,
+                "the token from the last AppRole login was rejected. Check the role's policies",
+            ),
+            Ok(_) => (
+                MIN_RELOGIN_INTERVAL,
+                "OpenBao refused the last AppRole login. Check the role ID and secret ID",
+            ),
+            Err(failure) if failure.retryable => (Duration::ZERO, ""),
+            Err(_) => (
+                LOGIN_TIMEOUT_PAUSE,
+                "the last AppRole login got no usable answer in time",
+            ),
+        };
+
+        *self
+            .login_pause
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = (!pause.is_zero()).then(|| LoginPause {
+            until: Instant::now() + pause,
+            reason: reason.to_owned(),
+        });
     }
 
     /// Replace `stale` (which OpenBao rejected) with a new token.
@@ -265,19 +313,18 @@ impl OpenBaoClient {
         }
 
         if matches!(self.auth, AuthConfig::Approle { .. }) {
-            let last = *self
-                .last_login
+            let pause = self
+                .login_pause
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
 
-            if let Some(elapsed) = last.map(|last| last.elapsed())
-                && elapsed < self.min_relogin_interval
+            if let Some(pause) = &*pause
+                && let Some(left) = pause.until.checked_duration_since(Instant::now())
             {
                 return Err(format!(
-                    "the token from the last AppRole login {} ms ago was rejected; not logging \
-                     in again for {} s. Check the role's policies",
-                    elapsed.as_millis(),
-                    self.min_relogin_interval.as_secs()
+                    "not logging in again for {} ms: {}",
+                    left.as_millis(),
+                    pause.reason
                 )
                 .into());
             }
@@ -325,7 +372,13 @@ impl OpenBaoClient {
         }
 
         let mut resp = match body {
-            Some(body) => headers!(self.agent.post(&url)).send_json(body),
+            Some(body) => {
+                // Serialized here, because a login body holds the secret ID
+                let body = Zeroizing::new(serde_json::to_vec(body)?);
+                headers!(self.agent.post(&url))
+                    .header("Content-Type", "application/json")
+                    .send(body.as_slice())
+            }
             None => headers!(self.agent.get(&url)).call(),
         }
         .map_err(|e| Failure {
@@ -341,10 +394,12 @@ impl OpenBaoClient {
                 retryable: true,
             });
         }
-        let text = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| format!("failed to read response from `{url}`: {e}"))?;
+        // A login response holds a token
+        let text = Zeroizing::new(
+            resp.body_mut()
+                .read_to_string()
+                .map_err(|e| format!("failed to read response from `{url}`: {e}"))?,
+        );
 
         // OpenBao returns `204 No Content` for some successful requests
         let json = if text.trim().is_empty() {
@@ -437,6 +492,33 @@ fn check_status(status: u16, resp: Value) -> Result<Value, BoxError> {
 fn parse_version(version: &str) -> Option<(u64, u64)> {
     let mut parts = version.trim_start_matches('v').split(['.', '-', '+']);
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// Overwrite a string inside a JSON value
+fn wipe_string(value: &mut Value) {
+    if let Value::String(secret) = value {
+        secret.zeroize();
+    }
+}
+
+/// Refuse a credential file that every user on the host can access. Its group may: an OpenBao
+/// Agent writes the token for vsignd as another user, with mode 0640 by default.
+fn check_private(path: &Path, what: &str) -> Result<(), BoxError> {
+    let mode = fs::metadata(path)
+        .map_err(|e| format!("can't read {what} `{}`: {e}", path.display()))?
+        .permissions()
+        .mode();
+
+    if mode & 0o007 != 0 {
+        return Err(format!(
+            "{what} `{}` is accessible by every user (mode {:o}): `chmod o-rwx` it",
+            path.display(),
+            mode & 0o777
+        )
+        .into());
+    }
+
+    Ok(())
 }
 
 /// Read a file containing a secret, stripping surrounding whitespace
@@ -637,9 +719,14 @@ mod tests {
         }
     }
 
+    fn write_secret(path: &Path, secret: &str) {
+        fs::write(path, secret).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
     fn token_auth(dir: &tempfile::TempDir, token: &str) -> (AuthConfig, std::path::PathBuf) {
         let token_file = dir.path().join("token");
-        fs::write(&token_file, format!("{token}\n")).unwrap();
+        write_secret(&token_file, &format!("{token}\n"));
         (
             AuthConfig::Token {
                 token_file: token_file.clone(),
@@ -854,7 +941,7 @@ mod tests {
 
         // No mark, another generation, or a plugin that went backwards: no start
         let err = ok(None, mark("a", 5), AdoptMode::Off).unwrap_err();
-        assert!(err.contains("vsign signer adopt"), "{err}");
+        assert!(err.contains("vsignd signer adopt"), "{err}");
         let err = ok(Some(mark("a", 5)), mark("b", 9), AdoptMode::Off).unwrap_err();
         assert!(err.contains("--accept-new-generation"), "{err}");
         let err = ok(Some(mark("a", 5)), mark("a", 4), AdoptMode::Off).unwrap_err();
@@ -887,7 +974,7 @@ mod tests {
         let err = load_plugin_key(&mock, &dir, &plugin_registry(&dir, None))
             .err()
             .unwrap();
-        assert!(err.to_string().contains("vsign signer adopt"), "{err}");
+        assert!(err.to_string().contains("vsignd signer adopt"), "{err}");
     }
 
     #[test]
@@ -1155,7 +1242,7 @@ mod tests {
         let err = PluginSigningKey::new(client.clone(), &key_config, &registry)
             .err()
             .unwrap();
-        assert!(err.to_string().contains("vsign signer adopt"), "{err}");
+        assert!(err.to_string().contains("vsignd signer adopt"), "{err}");
         set_adopt_mode(AdoptMode::Adopt);
         let (signing_key, _) = PluginSigningKey::new(client, &key_config, &registry).unwrap();
         set_adopt_mode(AdoptMode::Off);
@@ -1320,7 +1407,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let registry = plugin_registry(&dir, Some(mark("gen-1", 5)));
         let secret_id_file = dir.path().join("secret-id");
-        fs::write(&secret_id_file, "my-secret\n").unwrap();
+        write_secret(&secret_id_file, "my-secret\n");
         let auth = AuthConfig::Approle {
             role_id: "my-role".to_owned(),
             secret_id_file,
@@ -1337,7 +1424,7 @@ mod tests {
 
         // Later it does
         let mut client = OpenBaoClient::new(&config(&mock.addr, auth)).unwrap();
-        client.min_relogin_interval = Duration::ZERO;
+        client.login_pause = Mutex::new(None);
         let (signing_key, _) =
             PluginSigningKey::new(Arc::new(client), &plugin_key_config(CHAIN), &registry).unwrap();
         signing_key.sign_consensus(b"vote", None).unwrap();
@@ -1387,5 +1474,88 @@ mod tests {
         let status = resp.status().as_u16();
         let body = resp.body_mut().read_to_string().unwrap();
         (status, serde_json::from_str(&body).unwrap_or(Value::Null))
+    }
+
+    /// Votes refused while a client whose token expired logs in again, when that login (the
+    /// second one, after startup's) is answered with `failure`
+    fn refusals_after_failed_login(failure: (u16, Value), votes: usize) -> (Vec<String>, u32) {
+        let key = test_key();
+        let plugin = mock_plugin(&key, (6..20).map(|seq| (seq, false)).collect());
+        let logins = Arc::new(Mutex::new(0));
+        let mock = MockBao::start({
+            let (addr, logins) = (plugin.addr.clone(), logins.clone());
+            move |req| match req.path.as_str() {
+                "/v1/auth/approle/login" => {
+                    let mut logins = logins.lock().unwrap();
+                    *logins += 1;
+                    if *logins == 2 {
+                        return failure.clone();
+                    }
+                    (
+                        200,
+                        json!({ "auth": { "client_token": format!("token-{}", *logins) } }),
+                    )
+                }
+                "/v1/signer/sign/val" if req.token.as_deref() == Some("token-1") => denied(),
+                _ => forward(&addr, req),
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let registry = plugin_registry(&dir, Some(mark("gen-1", 5)));
+        let secret_id_file = dir.path().join("secret-id");
+        write_secret(&secret_id_file, "my-secret");
+        let auth = AuthConfig::Approle {
+            role_id: "my-role".to_owned(),
+            secret_id_file,
+            mount: "approle".to_owned(),
+        };
+        let client = OpenBaoClient::new(&config(&mock.addr, auth)).unwrap();
+        // The startup login was long ago
+        *client.login_pause.lock().unwrap() = None;
+
+        let (signing_key, _) =
+            PluginSigningKey::new(Arc::new(client), &plugin_key_config(CHAIN), &registry).unwrap();
+        let refusals = (0..votes)
+            .filter_map(|_| signing_key.sign_consensus(b"vote", None).err())
+            .map(|e| e.to_string())
+            .collect();
+        let logins = *logins.lock().unwrap();
+        (refusals, logins)
+    }
+
+    #[test]
+    fn a_server_error_during_login_does_not_block_signing() {
+        let (refusals, logins) =
+            refusals_after_failed_login((503, json!({ "errors": ["try again"] })), 3);
+        assert!(refusals.is_empty(), "{refusals:?}");
+        assert_eq!(logins, 3);
+    }
+
+    #[test]
+    fn a_refused_login_is_not_repeated_for_every_vote() {
+        let (refusals, logins) =
+            refusals_after_failed_login((400, json!({ "errors": ["invalid secret id"] })), 3);
+        assert_eq!(refusals.len(), 3);
+        assert!(refusals[0].contains("invalid secret id"), "{refusals:?}");
+        assert!(refusals[1].contains("Check the role ID"), "{refusals:?}");
+        assert_eq!(logins, 2);
+    }
+
+    #[test]
+    fn credential_files_must_not_be_accessible_by_everyone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = MockBao::start(|_| (200, json!({})));
+        let (auth, token_file) = token_auth(&dir, "s.abc");
+
+        for (mode, ok) in [(0o600, true), (0o640, true), (0o644, false)] {
+            fs::set_permissions(&token_file, fs::Permissions::from_mode(mode)).unwrap();
+            let result = OpenBaoClient::new(&config(&mock.addr, auth.clone()));
+            assert_eq!(result.is_ok(), ok, "{mode:o}");
+            if !ok {
+                let err = result.err().unwrap().to_string();
+                assert!(err.contains("accessible by every user"), "{err}");
+            }
+        }
     }
 }

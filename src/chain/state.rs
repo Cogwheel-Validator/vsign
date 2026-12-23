@@ -72,6 +72,18 @@ impl State {
         PathBuf::from(lock_path)
     }
 
+    /// Follow symlinks to the real state file. Writes replace the file by rename, which would
+    /// replace a link instead of its target, and the lock has to be the same one for everybody
+    /// who uses the file, whatever name they use for it.
+    fn resolve_path(path: &Path) -> Result<PathBuf, Error> {
+        match fs::canonicalize(path) {
+            Ok(path) => Ok(path),
+            // No file yet, or a dangling link: the caller reports it
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(path.to_owned()),
+            Err(e) => fail!(IoError, "error resolving {}: {}", path.display(), e),
+        }
+    }
+
     /// Take an exclusive, non-blocking lock on the state file's lock file
     fn acquire_lock(state_path: &Path) -> Result<File, Error> {
         let lock_path = Self::lock_path(state_path);
@@ -108,7 +120,7 @@ impl State {
     /// A missing file is an error: starting from an empty state would forget what was signed
     /// before. Use [`State::create`] (`vsignd state init`) to start a new signing history.
     pub fn open(path: impl AsRef<Path>, chain_id: &chain::Id) -> Result<Self, Error> {
-        let path = path.as_ref();
+        let path = &Self::resolve_path(path.as_ref())?;
 
         // Lock before reading, so a second process fails before it looks at the state
         let lock = Self::acquire_lock(path)?;
@@ -170,7 +182,7 @@ impl State {
         chain_id: &chain::Id,
         height: u64,
     ) -> Result<Self, Error> {
-        let path = path.as_ref();
+        let path = &Self::resolve_path(path.as_ref())?;
         let lock = Self::acquire_lock(path)?;
 
         if fs::symlink_metadata(path).is_ok() {
@@ -254,9 +266,15 @@ impl State {
         self.signer_mark.as_ref()
     }
 
-    /// Record the signer plugin state and write it to disk
+    /// Record the signer plugin state and write it to disk.
+    ///
+    /// Within a generation `seq` only goes up. Two sessions of one chain can get here in the
+    /// other order than they signed in, and the older mark must not replace the newer one.
     pub fn set_signer_mark(&mut self, mark: SignerMark) -> Result<(), Error> {
-        if self.signer_mark.as_ref() == Some(&mark) {
+        if let Some(current) = &self.signer_mark
+            && current.generation == mark.generation
+            && current.seq >= mark.seq
+        {
             return Ok(());
         }
 
@@ -323,11 +341,16 @@ impl State {
                     )
                 }
 
-                if new_state.block_id != self.consensus_state.block_id &&
-                    // disallow voting for two different block IDs during different steps
-                    ((new_state.block_id.is_some() && self.consensus_state.block_id.is_some()) ||
-                    // disallow voting `<nil>` and for a block ID on the same step
-                    (new_state.step == self.consensus_state.step))
+                // Only a proposal has step 0, and it always has a block ID. Step 0 without one is
+                // a state made by `create`, `raise_height` or the hook: nothing is signed there.
+                let nothing_signed =
+                    self.consensus_state.step == 0 && self.consensus_state.block_id.is_none();
+
+                // One message per step. Different steps may be for different blocks: a validator
+                // locked on one block prevotes it, and precommits another that gets +2/3.
+                if new_state.step == self.consensus_state.step
+                    && new_state.block_id != self.consensus_state.block_id
+                    && !nothing_signed
                 {
                     fail!(
                         StateErrorKind::DoubleSign,
@@ -589,10 +612,34 @@ mod tests {
         state!(1, 0, 1, None)
     );
 
+    successful_update_test!(
+        locked_prevote_then_precommit_of_another_block_success,
+        state!(1, 1, 1, block_id!(EXAMPLE_BLOCK_ID)),
+        state!(1, 1, 2, block_id!(EXAMPLE_DOUBLE_SIGN_BLOCK_ID))
+    );
+
     double_sign_test!(
-        step_update_with_different_block_id_double_sign,
+        second_proposal_double_sign,
         state!(1, 1, 0, block_id!(EXAMPLE_BLOCK_ID)),
+        state!(1, 1, 0, block_id!(EXAMPLE_DOUBLE_SIGN_BLOCK_ID))
+    );
+
+    double_sign_test!(
+        second_prevote_double_sign,
+        state!(1, 1, 1, block_id!(EXAMPLE_BLOCK_ID)),
         state!(1, 1, 1, block_id!(EXAMPLE_DOUBLE_SIGN_BLOCK_ID))
+    );
+
+    double_sign_test!(
+        nil_after_block_prevote_double_sign,
+        state!(1, 1, 1, block_id!(EXAMPLE_BLOCK_ID)),
+        state!(1, 1, 1, None)
+    );
+
+    double_sign_test!(
+        block_after_nil_prevote_double_sign,
+        state!(1, 1, 1, None),
+        state!(1, 1, 1, block_id!(EXAMPLE_BLOCK_ID))
     );
 
     double_sign_test!(
@@ -809,5 +856,65 @@ mod tests {
         };
         assert!(state.set_signer_mark(mark).is_err());
         assert!(state.signer_mark().is_none());
+    }
+
+    #[test]
+    fn first_signable_height_includes_its_proposal() {
+        let _guard = spawn_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = State::create(dir.path().join("s.json"), &chain(), 100).unwrap();
+
+        // Once only: the second one conflicts
+        let proposal = state!(100, 0, 0, block_id!(EXAMPLE_BLOCK_ID));
+        let other = state!(100, 0, 0, block_id!(EXAMPLE_DOUBLE_SIGN_BLOCK_ID));
+        state.update_consensus_state(proposal).unwrap();
+        let err = state.update_consensus_state(other.clone()).unwrap_err();
+        assert_eq!(err.kind(), StateErrorKind::DoubleSign);
+
+        state.raise_height(200).unwrap();
+        state
+            .update_consensus_state(state!(200, 0, 0, other.block_id))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_symlinked_state_file_is_followed() {
+        let _guard = spawn_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.json");
+        let link = dir.path().join("link.json");
+        drop(State::create(&real, &chain(), 100).unwrap());
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let mut state = State::open(&link, &chain()).unwrap();
+        assert!(State::open(&real, &chain()).is_err(), "not locked");
+
+        state
+            .update_consensus_state(state!(200, 0, 0, None))
+            .unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        drop(state);
+        let state = State::open(&real, &chain()).unwrap();
+        assert_eq!(state.consensus_state().height.value(), 200);
+
+        // A dangling link is not a place for a new history
+        fs::remove_file(&real).unwrap();
+        assert!(State::create(&link, &chain(), 1).is_err());
+    }
+
+    #[test]
+    fn signer_mark_never_goes_backwards_within_a_generation() {
+        let (_dir, mut state) = test_state(state!(100, 0, 0, None));
+        let mark = |generation: &str, seq| SignerMark {
+            generation: generation.into(),
+            seq,
+        };
+        state.set_signer_mark(mark("a", 11)).unwrap();
+        state.set_signer_mark(mark("a", 10)).unwrap();
+        assert_eq!(state.signer_mark(), Some(&mark("a", 11)));
+
+        // A new generation starts its own count
+        state.set_signer_mark(mark("b", 1)).unwrap();
+        assert_eq!(state.signer_mark(), Some(&mark("b", 1)));
     }
 }
