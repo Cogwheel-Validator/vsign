@@ -2,7 +2,7 @@
 # A local testnet for one network, all in docker, to see whether vsign ever
 # double signs and how many blocks it misses.
 #
-#   testnet/run.sh <celestia|atomone|simd> [--minutes N] [--no-chaos] [--keep] [--no-build]
+#   testnet/run.sh <celestia|atomone|simd|gnoland> [--minutes N] [--no-chaos] [--keep] [--no-build]
 #
 # Three validators:
 #   node0  plain CometBFT priv_validator_key.json, 70% of the power, so the chain
@@ -12,6 +12,11 @@
 #   node2  vsignd + OpenBao + signer plugin, key on a SoftHSM token (option B)
 # Each 15%. vsignd talks to its node over a unix socket and to its OpenBao over
 # loopback (it shares the OpenBao container's network), with timeout_ms=400.
+#
+# gnoland (gno.land on tm2) isn't a Cosmos SDK chain: its validator set goes
+# straight into genesis.json, its nodes take vsignd's connection through their
+# tmkms_listener (the Tendermint v0.34 privval protocol), and it has no slashing
+# and no on-chain evidence, so double signs are caught in the node logs.
 #
 # With chaos (the default) the run also kills and restarts vsignd, restarts and
 # unseals OpenBao, kills a validator node, and for a while runs a second node
@@ -24,7 +29,7 @@
 # evidence lands on chain, a validator loses its power, or the chain stops.
 set -euo pipefail
 
-usage="usage: testnet/run.sh <celestia|atomone|simd> [--minutes N] [--no-chaos] [--keep] [--no-build]"
+usage="usage: testnet/run.sh <celestia|atomone|simd|gnoland> [--minutes N] [--no-chaos] [--keep] [--no-build]"
 network="${1:?$usage}"
 shift
 minutes=30 chaos=1 keep=0 build=1
@@ -48,6 +53,9 @@ root="$(dirname "$here")"
 source "$here/networks/$network.env"
 # Key type of node1's plugin key: ed25519 unless the network sets mldsa65
 NODE1_KEY_TYPE="${NODE1_KEY_TYPE:-ed25519}"
+# cosmos (Cosmos SDK + CometBFT) or gno (gno.land on tm2)
+KIND="${KIND:-cosmos}"
+[[ "$KIND" == cosmos || "$NODE1_KEY_TYPE" == ed25519 ]] || { echo "$network takes Ed25519 keys only" >&2; exit 2; }
 
 docker="${DOCKER:-docker}"
 work="$here/.work/$network"
@@ -261,8 +269,10 @@ vsignd_start() { vsignd_run "$1" "$2" "$3" -d start -c /data/vsign.toml > /dev/n
 
 node_start() { # name, extra docker args...
   local name="$1"; shift
+  local home=(--home /data)
+  [[ "$KIND" == gno ]] && home=(--data-dir /data --genesis /data/genesis.json)
   "$docker" run -d --name "$p-$name" --network "$net" --network-alias "$name" --user "$user" -e HOME=/data \
-    -v "$work/$name:/data:z" "$@" --entrypoint "$BIN" "$IMAGE" start --home /data $START_ARGS > /dev/null
+    -v "$work/$name:/data:z" "$@" --entrypoint "$BIN" "$IMAGE" start "${home[@]}" $START_ARGS > /dev/null
 }
 
 start_validator_node() { # name: node1/node2 and their duplicates use a signer socket
@@ -276,6 +286,7 @@ start_validator_node() { # name: node1/node2 and their duplicates use a signer s
 }
 
 make_genesis() {
+  [[ "$KIND" == gno ]] && { make_genesis_gno "$@"; return; }
   local pub1="$1" pub2="$2" n
   log "creating genesis"
   for n in node0 node1 node2 node1dup node2dup; do
@@ -336,6 +347,56 @@ make_genesis() {
     [[ -z "$MIN_GAS_PRICES" ]] || set_toml "$work/$n/config/app.toml" minimum-gas-prices "\"$MIN_GAS_PRICES\""
   done
   # The duplicates are the same validators as node1/node2, on other machines
+}
+
+# gno.land: no gentx or staking. Each node gets a config and secrets, and the
+# validators (with their power) are written into genesis.json directly.
+make_genesis_gno() {
+  local pubs=("" "$1" "$2") n
+  log "creating genesis"
+  for n in node0 node1 node2 node1dup node2dup; do
+    chain config init --config-path "/w/$n/config/config.toml" > /dev/null
+    chain secrets init --data-dir "/w/$n/secrets" > /dev/null
+  done
+  pubs[0]="$(jq -r .pub_key.value "$work/node0/secrets/priv_validator_key.json")"
+
+  local g="$work/genesis.json" i power vals="[]"
+  "$docker" run --rm --user "$user" -v "$work:/w:z" --entrypoint gnogenesis "$IMAGE" \
+    generate --chain-id "$CHAIN_ID" --output-path /w/genesis.json > /dev/null
+  for i in 0 1 2; do
+    power=15
+    [[ $i == 0 ]] && power=70
+    vals="$(jq -c --arg a "$(python3 "$here/monitor.py" --gno-address "${pubs[$i]}")" --arg k "${pubs[$i]}" \
+      --arg p "$power" --arg n "node$i" \
+      '. + [{address: $a, pub_key: {"@type": "/tm.PubKeyEd25519", value: $k}, power: $p, name: $n}]' <<<"$vals")"
+  done
+  jq --argjson v "$vals" '.validators = $v' "$g" > "$g.tmp" && mv "$g.tmp" "$g"
+  "$docker" run --rm --user "$user" -v "$work:/w:z" --entrypoint gnogenesis "$IMAGE" \
+    verify --genesis-path /w/genesis.json > /dev/null
+
+  local peers="" id
+  for n in node0 node1 node2 node1dup node2dup; do
+    cp "$g" "$work/$n/genesis.json"
+    id="$(chain secrets get --data-dir "/w/$n/secrets" node_id | jq -r .id)"
+    echo "$id" > "$work/$n/node-id"
+  done
+  for n in node0 node1 node2; do peers="${peers:+$peers,}$(cat "$work/$n/node-id")@$n:26656"; done
+
+  # gnoland config set, once per key: tm2's config has the same key names in
+  # several sections, so set_toml's first match won't do
+  local settings
+  for n in node0 node1 node2 node1dup node2dup; do
+    settings=(p2p.persistent_peers "$peers" p2p.allow_duplicate_ip true
+      consensus.peer_gossip_sleep_duration 10ms consensus.timeout_commit "$TIMEOUT_COMMIT"
+      rpc.laddr tcp://0.0.0.0:26657)
+    # node1/node2 and their duplicates wait for vsignd to dial in on a unix
+    # socket (no SecretConnection, so no allowlist: file permissions guard it)
+    [[ $n == node0 ]] || settings+=(consensus.priv_validator.tmkms_listener.chain_id "$CHAIN_ID"
+      consensus.priv_validator.tmkms_listener.listen_addr unix:///sock/privval.sock)
+    "$docker" run --rm --user "$user" -v "$work:/w:z" --entrypoint sh "$IMAGE" -c \
+      'c="$1"; shift; while [ $# -gt 0 ]; do gnoland config set --config-path "$c" "$1" "$2" > /dev/null || exit 1; shift 2; done' \
+      sh "/w/$n/config/config.toml" "${settings[@]}" || die "configuring $n"
+  done
 }
 
 type_url() { # protobuf type URL of a validator key type

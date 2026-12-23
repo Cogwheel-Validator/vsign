@@ -4,8 +4,13 @@
 Run mode records every block from --start for --minutes into blocks.jsonl:
 who signed the previous block, who proposed, and any evidence. Report mode
 (--report-only) adds the vsignd logs (signing latency, refusals, errors) and
-writes report.json. Either mode exits non-zero if the run failed: double-sign
-evidence on chain, a validator lost power, or the chain stopped.
+the nodes' conflicting-vote warnings, and writes report.json. Either mode exits
+non-zero if the run failed: double-sign evidence on chain or conflicting votes
+seen by a node, a validator lost power, or the chain stopped.
+
+Both CometBFT and gno.land's tm2 are read. tm2 puts no evidence in blocks, so
+on gnoland a double sign shows only as a conflicting-vote warning in the node
+logs. --gno-address prints the gno.land (bech32) address of a public key.
 
 Standard library only.
 """
@@ -34,6 +39,44 @@ def address(pub_b64):
     return hashlib.sha256(base64.b64decode(pub_b64)).hexdigest()[:40].upper()
 
 
+BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+
+def bech32(hrp, data):
+    """BIP-173 bech32 of bytes (as gno.land and Cosmos encode addresses)."""
+    acc, bits, words = 0, 0, []
+    for b in data:
+        acc, bits = (acc << 8) | b, bits + 8
+        while bits >= 5:
+            bits -= 5
+            words.append((acc >> bits) & 31)
+    if bits:
+        words.append((acc << (5 - bits)) & 31)
+    chk = 1
+    for v in [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp] + words + [0] * 6:
+        top, chk = chk >> 25, (chk & 0x1FFFFFF) << 5 ^ v
+        for i, g in enumerate((0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)):
+            chk ^= g if (top >> i) & 1 else 0
+    chk ^= 1
+    return hrp + "1" + "".join(BECH32[w] for w in words + [(chk >> 5 * (5 - i)) & 31 for i in range(6)])
+
+
+def gno_address(pub_b64):
+    """gno.land address of an Ed25519 key: the same 20 bytes as CometBFT's, in bech32 with prefix g."""
+    return bech32("g", hashlib.sha256(base64.b64decode(pub_b64)).digest()[:20])
+
+
+def commit_votes(last_commit):
+    """Validator address -> flag for the commit of the previous block. CometBFT
+    lists signatures with a block ID flag; tm2 lists precommits, null if absent."""
+    last_commit = last_commit or {}
+    if "signatures" in last_commit:
+        return {s["validator_address"]: FLAG_NAMES.get(s["block_id_flag"], str(s["block_id_flag"]))
+                for s in last_commit["signatures"] if s.get("validator_address")}
+    return {v["validator_address"]: "commit" if (v.get("block_id") or {}).get("hash") else "nil"
+            for v in last_commit.get("precommits") or [] if v and v.get("validator_address")}
+
+
 def validator_set(base, height=None):
     query = f"?height={height}&per_page=100" if height else "?per_page=100"
     return {v["address"]: int(v["voting_power"]) for v in rpc(base, f"/validators{query}")["validators"]}
@@ -41,7 +84,9 @@ def validator_set(base, height=None):
 
 def run(args):
     work = pathlib.Path(args.work)
-    names = {address(pub): name for name, pub in (p.split("=", 1) for p in args.pub)}
+    names = {}
+    for name, pub in (p.split("=", 1) for p in args.pub):
+        names[address(pub)] = names[gno_address(pub)] = name
     start_set = validator_set(args.rpc, args.start)
     for addr in start_set:
         names.setdefault(addr, "node0")
@@ -58,18 +103,13 @@ def run(args):
                 latest = next_height - 1
             while next_height <= latest:
                 block = rpc(args.rpc, f"/block?height={next_height}")["block"]
-                sigs = block["last_commit"]["signatures"]
-                evidence = block.get("evidence", {}).get("evidence") or []
+                evidence = (block.get("evidence") or {}).get("evidence") or []
                 record = {
                     "height": next_height,
                     "time": block["header"]["time"],
                     "proposer": names.get(block["header"]["proposer_address"], block["header"]["proposer_address"]),
                     # who signed the commit of the previous block
-                    "signed": {
-                        names.get(s["validator_address"], s["validator_address"] or "?"): FLAG_NAMES.get(
-                            s["block_id_flag"], str(s["block_id_flag"]))
-                        for s in sigs if s.get("validator_address")
-                    },
+                    "signed": {names.get(a, a): flag for a, flag in commit_votes(block["last_commit"]).items()},
                     "evidence": evidence,
                 }
                 for name in set(names.values()) - set(record["signed"]):
@@ -125,6 +165,23 @@ def vsignd_logs(work):
 METRIC = re.compile(r'^vsign_signer_sign_requests_total\{chain_id="[^"]*",result="([^"]+)"\} (\d+)', re.M)
 
 
+# CometBFT and tm2 log this when a node sees two votes from one validator for the
+# same height, round and type; tm2 also logs it when the conflict is its own vote
+CONFLICT = re.compile(r"[Cc]onflicting vote")
+
+
+def conflicting_votes(work):
+    """Conflicting-vote lines per node log. On tm2 there is no on-chain evidence,
+    so this is how a double sign shows."""
+    out = {}
+    for log in sorted((work / "logs").glob("node*.log")):
+        with open(log, errors="replace") as f:
+            lines = [line.strip()[:500] for line in f if CONFLICT.search(line)]
+        if lines:
+            out[log.stem] = {"count": len(lines), "first": lines[:3]}
+    return out
+
+
 def plugin_counters(work):
     """Sign requests by result, as each plugin counted them since its last restart."""
     out = {}
@@ -148,6 +205,9 @@ def report(args):
     failures = json.loads((work / "monitor-failures.json").read_text()) if (work / "monitor-failures.json").exists() \
         else ["the monitor did not finish"]
     chaos = [json.loads(line) for line in open(work / "chaos.jsonl")] if (work / "chaos.jsonl").exists() else []
+    conflicts = conflicting_votes(work) if (work / "logs").exists() else {}
+    failures = failures + [f"{node} saw {c['count']} conflicting votes: {c['first'][0]}"
+                           for node, c in conflicts.items()]
 
     validators = {}
     for b in blocks:
@@ -173,6 +233,7 @@ def report(args):
         "from_height": blocks[0]["height"] if blocks else None,
         "to_height": blocks[-1]["height"] if blocks else None,
         "evidence": sum(len(b["evidence"]) for b in blocks),
+        "conflicting_votes": conflicts,
         "validators": validators,
         "vsignd": vsignd_logs(work) if (work / "logs").exists() else {},
         "plugin": plugin_counters(work),
@@ -217,13 +278,19 @@ def ranges(heights):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--work", required=True)
+    parser.add_argument("--work")
     parser.add_argument("--report-only", action="store_true")
     parser.add_argument("--rpc")
     parser.add_argument("--pub", action="append", default=[], help="name=base64 public key")
     parser.add_argument("--minutes", type=float, default=30)
     parser.add_argument("--start", type=int, default=1)
+    parser.add_argument("--gno-address", metavar="PUB", help="print the gno.land address of a base64 Ed25519 key")
     args = parser.parse_args()
+    if args.gno_address:
+        print(gno_address(args.gno_address))
+        return
+    if not args.work or not (args.report_only or args.rpc):
+        parser.error("--work is required, and --rpc unless --report-only")
     sys.exit(report(args) if args.report_only else run(args))
 
 
