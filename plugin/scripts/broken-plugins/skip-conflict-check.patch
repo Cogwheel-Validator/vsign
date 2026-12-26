@@ -1,0 +1,11 @@
+--- a/signer/backend.go
++++ b/signer/backend.go
+@@ -747,7 +747,7 @@
+ 				if err != nil {
+ 					return fmt.Errorf("stored sign bytes of chain %q do not parse: %w", chainID, err)
+ 				}
+-				if !msg.sameExceptTimestamp(prev) {
++				if st.SignBytes = signBytes; false && !msg.sameExceptTimestamp(prev) {
+ 					return refuseAs(codeDoubleSign, "double sign refused: a different message was already signed at %d/%d/%s",
+ 						st.Height, st.Round, stepName(st.Step))
+ 				}

@@ -3,11 +3,13 @@
 # SoftHSM is not an HSM.
 #
 #   docker build -f docker/Dockerfile -t vsign-openbao-softhsm .
-ARG OPENBAO_IMAGE=openbao/openbao:2.7.3
+ARG OPENBAO_IMAGE=openbao/openbao:2.7.4
 
 FROM golang:1.27-alpine AS build
-RUN apk add --no-cache gcc musl-dev
+RUN apk add --no-cache bash curl gcc linux-headers make musl-dev perl
 WORKDIR /src
+COPY scripts/openssl.sh scripts/
+RUN scripts/openssl.sh
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .

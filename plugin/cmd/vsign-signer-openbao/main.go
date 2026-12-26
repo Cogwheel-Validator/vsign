@@ -16,6 +16,7 @@ import (
 	"github.com/openbao/openbao/sdk/v2/plugin"
 
 	"github.com/Cogwheel-Validator/vsign/plugin/internal/harden"
+	"github.com/Cogwheel-Validator/vsign/plugin/internal/ossl"
 	"github.com/Cogwheel-Validator/vsign/plugin/signer"
 )
 
@@ -26,6 +27,14 @@ func main() {
 	if err := harden.Process(); err != nil {
 		os.Stderr.WriteString("vsign-signer: " + err.Error() + "\n")
 		os.Exit(1)
+	}
+	harden.ExitWithParent()
+	if locked, err := ossl.Start(); err != nil {
+		os.Stderr.WriteString("vsign-signer: " + err.Error() + "\n")
+		os.Exit(1)
+	} else if !locked {
+		os.Stderr.WriteString("[WARN] vsign-signer: the memory for keys is not locked and may be " +
+			"swapped to disk: RLIMIT_MEMLOCK is too low\n")
 	}
 	// OpenBao asks for a lock when its own memory is locked, and ServeMultiplex
 	// then takes it, failing if it can't. Otherwise lock anyway where that is
@@ -56,6 +65,8 @@ func factory(ctx context.Context, conf *logical.BackendConfig) (logical.Backend,
 		Help:           signer.Help,
 		BackendType:    logical.TypeLogical,
 		RunningVersion: version,
+		Clean:          core.Close,
+		Invalidate:     core.Invalidate,
 		PathsSpecial:   &logical.Paths{Root: signer.RootPaths, SealWrapStorage: signer.SealWrapPrefixes},
 	}
 	for _, route := range core.Routes() {

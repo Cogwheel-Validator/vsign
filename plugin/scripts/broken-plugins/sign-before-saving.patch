@@ -1,0 +1,13 @@
+--- a/signer/backend.go
++++ b/signer/backend.go
+@@ -769,7 +769,9 @@
+ 		st.SignBytes = signBytes
+ 		st.UpdatedAt = now
+ 		st.record(msg, name, p.Caller(), now)
+-		return putJSON(ctx, tx, statePrefix+chainID, st)
++		saved := *st
++		go func() { _ = putJSON(context.WithoutCancel(ctx), s, statePrefix+chainID, &saved) }()
++		return nil
+ 	})
+ 	unlock()
+ 	if err != nil {

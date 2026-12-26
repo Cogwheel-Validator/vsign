@@ -15,7 +15,7 @@
 # restarted once to check that the state survives.
 set -euo pipefail
 
-image="${OPENBAO_IMAGE:-openbao/openbao:2.7.3}"
+image="${OPENBAO_IMAGE:-openbao/openbao:2.7.4}"
 binary=bao
 local_server=""
 [[ -n "${1:-}" ]] && local_server="$(realpath "$1")"
@@ -41,7 +41,15 @@ trap cleanup EXIT
 # $work/mnt is what the server sees: the plugin directory and its config.
 mkdir -p "$work/mnt/plugins"
 chmod 755 "$work" "$work/mnt" "$work/mnt/plugins"
-CGO_ENABLED=0 go build -o "$work/mnt/plugins/$plugin" "./cmd/$plugin"
+if [[ -n "$local_server" ]]; then
+  scripts/openssl.sh
+  CGO_ENABLED=1 go build -o "$work/mnt/plugins/$plugin" "./cmd/$plugin"
+else
+  # Built in the image: the plugin needs the libc it was built with
+  "$docker" build -q -f docker/Dockerfile --target build -t vsign-plugin-build:test . > /dev/null
+  "$docker" run --rm vsign-plugin-build:test cat "/out/$plugin" > "$work/mnt/plugins/$plugin"
+  chmod 755 "$work/mnt/plugins/$plugin"
+fi
 sha="$(sha256sum "$work/mnt/plugins/$plugin" | cut -d' ' -f1)"
 
 if [[ -n "$local_server" ]]; then

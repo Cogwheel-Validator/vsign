@@ -11,7 +11,7 @@ docker="${DOCKER:-docker}"
 cd "$(dirname "$0")/.."
 
 image=vsign-openbao-softhsm:test
-"$docker" build -q -f docker/Dockerfile --build-arg "OPENBAO_IMAGE=${OPENBAO_IMAGE:-openbao/openbao:2.7.3}" \
+"$docker" build -q -f docker/Dockerfile --build-arg "OPENBAO_IMAGE=${OPENBAO_IMAGE:-openbao/openbao:2.7.4}" \
   -t "$image" . > /dev/null
 
 container="vsign-pkcs11-test-$RANDOM"

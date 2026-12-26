@@ -1,4 +1,7 @@
 dist/
 docker/
-scripts/
+scripts/*
+!scripts/openssl.sh
 *.md
+# OpenSSL built for this machine; the image builds its own
+third_party/
