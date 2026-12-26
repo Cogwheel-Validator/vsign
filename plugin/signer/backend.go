@@ -65,9 +65,11 @@ func refuseAs(code, format string, args ...any) error {
 }
 
 const (
-	keyPrefix   = "key/"
+	keyPrefix   = "key/"  // full key entries
+	infoPrefix  = "info/" // the same without the private key
 	statePrefix = "state/"
 	configKey   = "config"
+	pinKey      = "pkcs11-pin"
 
 	storageVersion = 1
 )
@@ -88,11 +90,13 @@ type keyEntry struct {
 	// KeyType is ed25519 (the default, also when empty) or mldsa65.
 	KeyType string `json:"key_type,omitempty"`
 
-	// For backendPKCS11: the token object, and the public key it had when the
-	// entry was created, so a swapped object is noticed.
+	// For backendPKCS11: the token object.
 	PKCS11Label string `json:"pkcs11_label,omitempty"`
 	PKCS11ID    string `json:"pkcs11_id,omitempty"`
-	PublicKey   []byte `json:"public_key,omitempty"`
+
+	// PublicKey is what the key had when the entry was created, so that a
+	// swapped key is noticed. Older entries of stored keys don't have it.
+	PublicKey []byte `json:"public_key,omitempty"`
 }
 
 // config holds the mount's switches for operations that can lose a key, put
@@ -117,7 +121,31 @@ type pkcs11Config struct {
 	Lib        string `json:"lib"`
 	TokenLabel string `json:"token_label,omitempty"`
 	Slot       *uint  `json:"slot,omitempty"`
-	PIN        string `json:"pin,omitempty"`
+
+	// The PIN is stored under pinKey, so that it is read only to log in. PINID
+	// names it and changes with it. PIN is only set in configurations written
+	// before that; the next config write moves it.
+	PINID string `json:"pin_id,omitempty"`
+	PIN   string `json:"pin,omitempty"`
+}
+
+type pinEntry struct {
+	ID  string `json:"id"`
+	PIN string `json:"pin"`
+}
+
+func (c *pkcs11Config) loadPIN(ctx context.Context, s Store) (string, error) {
+	if c.PINID == "" {
+		return c.PIN, nil
+	}
+	var e pinEntry
+	if _, err := getJSON(ctx, s, pinKey, &e); err != nil {
+		return "", err
+	}
+	if e.ID != c.PINID {
+		return "", fmt.Errorf("the PKCS#11 PIN in storage is not the configured one: set config pkcs11_pin again")
+	}
+	return e.PIN, nil
 }
 
 func (c *config) describe() map[string]any {
@@ -134,7 +162,7 @@ func (c *config) describe() map[string]any {
 			out["pkcs11_slot"] = *p.Slot
 		}
 		// The PIN is never returned
-		out["pkcs11_pin_set"] = p.PIN != ""
+		out["pkcs11_pin_set"] = p.PIN != "" || p.PINID != ""
 	}
 	return out
 }
@@ -178,12 +206,33 @@ func (b *Backend) writeConfig(ctx context.Context, s Storage, p Params) (map[str
 		if err := c.updatePKCS11(p); err != nil {
 			return err
 		}
+		if err := c.storePIN(ctx, tx); err != nil {
+			return err
+		}
 		return putJSON(ctx, tx, configKey, c)
 	})
 	if err != nil {
 		return nil, err
 	}
 	return c.describe(), nil
+}
+
+// storePIN moves a new PIN out of the configuration into its own entry, and
+// deletes that entry when there is no PIN any more.
+func (c *config) storePIN(ctx context.Context, tx Store) error {
+	if c.PKCS11 == nil || c.PKCS11.PIN == "" && c.PKCS11.PINID == "" {
+		return tx.Delete(ctx, pinKey)
+	}
+	if c.PKCS11.PIN == "" {
+		return nil
+	}
+	id, err := randomID()
+	if err != nil {
+		return err
+	}
+	pin := c.PKCS11.PIN
+	c.PKCS11.PINID, c.PKCS11.PIN = id, ""
+	return putJSON(ctx, tx, pinKey, pinEntry{ID: id, PIN: pin})
 }
 
 // updatePKCS11 applies the pkcs11_* fields present in the request. An empty
@@ -202,7 +251,7 @@ func (c *config) updatePKCS11(p Params) error {
 		c.PKCS11.TokenLabel = p.String("pkcs11_token_label")
 	}
 	if p.Has("pkcs11_pin") {
-		c.PKCS11.PIN = p.String("pkcs11_pin")
+		c.PKCS11.PIN, c.PKCS11.PINID = p.String("pkcs11_pin"), ""
 	}
 	if p.Has("pkcs11_slot") {
 		switch slot := p.Int64("pkcs11_slot"); {
@@ -253,12 +302,13 @@ type chainState struct {
 	History []historyEntry `json:"history,omitempty"`
 }
 
-// Backend holds the per-mount locks. It keeps no copy of the signing state:
-// every decision is made from storage, inside the lock.
+// Backend holds the per-mount locks and loaded keys. It keeps no copy of the
+// signing state: every decision is made from storage, inside the lock.
 type Backend struct {
 	locks [64]sync.Mutex
 	now   func() time.Time
 	hsm   hsm
+	keys  loadedKeys
 
 	countsMu sync.Mutex
 	counts   map[[2]string]uint64 // (chain ID, result) -> sign requests
@@ -282,6 +332,7 @@ func getJSON(ctx context.Context, s Store, key string, out any) (bool, error) {
 	if raw == nil {
 		return false, nil
 	}
+	defer wipe(raw) // may hold a PIN
 	if err := json.Unmarshal(raw, out); err != nil {
 		return false, fmt.Errorf("corrupt entry %q: %w", key, err)
 	}
@@ -293,10 +344,11 @@ func putJSON(ctx context.Context, s Store, key string, v any) error {
 	if err != nil {
 		return err
 	}
+	defer wipe(raw)
 	return s.Put(ctx, key, raw)
 }
 
-func newGeneration() (string, error) {
+func randomID() (string, error) {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", err
@@ -330,30 +382,6 @@ func (st *chainState) describe(chainID string) map[string]any {
 		"paused":           st.Paused,
 		"max_height_jump":  st.MaxHeightJump,
 	}
-}
-
-// loadKey opens a key for use. The caller must Close the signer.
-func (b *Backend) loadKey(ctx context.Context, s Store, name string) (*keyEntry, keySigner, error) {
-	raw, err := s.Get(ctx, keyPrefix+name)
-	if err != nil {
-		return nil, nil, err
-	}
-	if raw == nil {
-		return nil, nil, refuseAs(codeNoKey, "no key named %q", name)
-	}
-	var k keyEntry
-	err = json.Unmarshal(raw, &k)
-	wipe(raw)
-	if err != nil || k.Version != storageVersion {
-		wipe(k.Seed)
-		return nil, nil, fmt.Errorf("key %q has an unsupported storage format", name)
-	}
-	signer, err := b.openSigner(ctx, s, name, &k)
-	if err != nil {
-		wipe(k.Seed)
-		return nil, nil, err
-	}
-	return &k, signer, nil
 }
 
 func loadState(ctx context.Context, s Store, chainID string) (*chainState, error) {
@@ -456,16 +484,7 @@ func (b *Backend) writeKey(ctx context.Context, s Storage, p Params) (map[string
 		entry.Seed = priv.Seed()
 		wipe(priv)
 	}
-	signer, err := b.openSigner(ctx, s, name, &entry)
-	if err != nil {
-		wipe(entry.Seed)
-		return nil, err
-	}
-	defer signer.Close()
-	if entry.Backend == backendPKCS11 {
-		entry.PublicKey = signer.PublicKey()
-	}
-	encoded, err := json.Marshal(&entry)
+	encoded, info, err := b.encodeEntry(ctx, s, name, &entry)
 	if err != nil {
 		return nil, err
 	}
@@ -481,32 +500,63 @@ func (b *Backend) writeKey(ctx context.Context, s Storage, p Params) (map[string
 			wipe(existing)
 			return refuse("key %q already exists; keys are never replaced", name)
 		}
-		return tx.Put(ctx, keyPrefix+name, encoded)
+		if err := tx.Put(ctx, keyPrefix+name, encoded); err != nil {
+			return err
+		}
+		return putJSON(ctx, tx, infoPrefix+name, info)
 	})
 	if err != nil {
 		return nil, err
 	}
-	return describeKey(name, &entry, signer), nil
+	return describeKey(name, info), nil
 }
 
-func describeKey(name string, k *keyEntry, signer keySigner) map[string]any {
+// encodeEntry checks that a new key works, and returns its entry as it will be
+// stored and its public part. It wipes the entry's private key.
+func (b *Backend) encodeEntry(ctx context.Context, s Storage, name string, k *keyEntry) ([]byte, *keyEntry, error) {
+	info := *k
+	info.Seed = nil
+	if k.Backend == backendPKCS11 {
+		signer, err := b.openSigner(ctx, s, name, k)
+		if err != nil {
+			return nil, nil, err
+		}
+		info.PublicKey = signer.PublicKey()
+		encoded, err := json.Marshal(&info)
+		return encoded, &info, err
+	}
+
+	seed := append([]byte(nil), k.Seed...)
+	defer wipe(seed)
+	key, err := toOpenSSL(name, k)
+	if err != nil {
+		return nil, nil, err
+	}
+	info.PublicKey = key.Public()
+	key.Free()
+	full := info
+	full.Seed = seed
+	encoded, err := json.Marshal(&full)
+	return encoded, &info, err
+}
+
+func describeKey(name string, k *keyEntry) map[string]any {
 	return map[string]any{
 		"name":       name,
 		"chain_id":   k.ChainID,
 		"type":       k.keyType(),
 		"backend":    k.Backend,
-		"public_key": base64.StdEncoding.EncodeToString(signer.PublicKey()),
+		"public_key": base64.StdEncoding.EncodeToString(k.PublicKey),
 		"imported":   k.Imported,
 	}
 }
 
 func (b *Backend) readKey(ctx context.Context, s Storage, p Params) (map[string]any, error) {
-	k, signer, err := b.loadKey(ctx, s, p.String("name"))
+	info, err := loadInfo(ctx, s, p.String("name"))
 	if err != nil {
 		return nil, err
 	}
-	defer signer.Close()
-	return describeKey(p.String("name"), k, signer), nil
+	return describeKey(p.String("name"), info), nil
 }
 
 func (b *Backend) deleteKey(ctx context.Context, s Storage, p Params) (map[string]any, error) {
@@ -517,8 +567,17 @@ func (b *Backend) deleteKey(ctx context.Context, s Storage, p Params) (map[strin
 	if !cfg.AllowKeyDeletion {
 		return nil, refuse("key deletion is disabled on this mount (config allow_key_deletion)")
 	}
-	defer b.lock(keyPrefix + p.String("name"))()
-	return nil, s.Delete(ctx, keyPrefix+p.String("name"))
+	name := p.String("name")
+	defer b.lock(keyPrefix + name)()
+	err = s.Update(ctx, func(tx Store) error {
+		if err := tx.Delete(ctx, keyPrefix+name); err != nil {
+			return err
+		}
+		return tx.Delete(ctx, infoPrefix+name)
+	})
+	// Also after an error: the key may be gone from storage all the same
+	b.keys.drop(name)
+	return nil, err
 }
 
 func (b *Backend) listKeys(ctx context.Context, s Storage, _ Params) (map[string]any, error) {
@@ -550,7 +609,7 @@ func (b *Backend) initState(ctx context.Context, s Storage, p Params) (map[strin
 	if p.Int64("max_height_jump") < 0 {
 		return nil, refuse("max_height_jump cannot be negative; 0 means no limit")
 	}
-	generation, err := newGeneration()
+	generation, err := randomID()
 	if err != nil {
 		return nil, err
 	}
@@ -590,7 +649,7 @@ func (b *Backend) initState(ctx context.Context, s Storage, p Params) (map[strin
 // failover where the stored state can no longer be trusted to be the latest.
 func (b *Backend) setFloor(ctx context.Context, s Storage, p Params) (map[string]any, error) {
 	chainID, height := p.String("chain_id"), p.Int64("height")
-	generation, err := newGeneration()
+	generation, err := randomID()
 	if err != nil {
 		return nil, err
 	}
@@ -643,11 +702,10 @@ func (b *Backend) sign(ctx context.Context, s Storage, p Params) (out map[string
 		}
 	}
 
-	key, signer, err := b.loadKey(ctx, s, name)
+	key, err := loadInfo(ctx, s, name)
 	if err != nil {
 		return nil, err
 	}
-	defer signer.Close()
 	if msg.ChainID != key.ChainID {
 		return nil, refuseAs(codeWrongChain, "key %q signs for chain %q, not %q", name, key.ChainID, msg.ChainID)
 	}
@@ -718,6 +776,11 @@ func (b *Backend) sign(ctx context.Context, s Storage, p Params) (out map[string
 		return nil, err
 	}
 
+	// The private key is only touched from here on
+	signer, err := b.openSigner(ctx, s, name, key)
+	if err != nil {
+		return nil, err
+	}
 	out = st.describe(chainID)
 	out["reused"] = reused
 	// st.SignBytes is what storage holds for this height/round/step, which on

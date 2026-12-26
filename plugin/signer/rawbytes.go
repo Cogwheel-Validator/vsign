@@ -61,11 +61,10 @@ func (b *Backend) signRaw(ctx context.Context, s Storage, p Params) (out map[str
 		return nil, refuseAs(codeRawNotAllowed, "raw-bytes signing for unique_id %q is not allowed on this mount (config raw_bytes_unique_ids)", uniqueID)
 	}
 
-	key, signer, err := b.loadKey(ctx, s, name)
+	key, err := loadInfo(ctx, s, name)
 	if err != nil {
 		return nil, err
 	}
-	defer signer.Close()
 	if reqChain != key.ChainID {
 		return nil, refuseAs(codeWrongChain, "key %q signs for chain %q, not %q", name, key.ChainID, reqChain)
 	}
@@ -79,6 +78,10 @@ func (b *Backend) signRaw(ctx context.Context, s Storage, p Params) (out map[str
 		return nil, refuseAs(codePaused, "signing is paused for chain %q", chainID)
 	}
 
+	signer, err := b.openSigner(ctx, s, name, key)
+	if err != nil {
+		return nil, err
+	}
 	sig, err := signer.Sign(ctx, rawBytesSignBytes(chainID, uniqueID, raw))
 	if err != nil {
 		return nil, err

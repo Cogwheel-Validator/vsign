@@ -1,5 +1,3 @@
-//go:build cgo
-
 package signer
 
 import (
@@ -7,6 +5,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,7 +29,7 @@ import (
 // an arbitrary library.
 type hsm struct {
 	mu   sync.Mutex
-	conf []byte // the configuration the module was opened with
+	conf []byte // hash of the configuration the module was opened with
 	kms  kms.KMS
 
 	opened time.Time
@@ -82,17 +81,29 @@ func (h *hsm) openedBefore(age time.Duration) bool {
 	return time.Since(h.opened) >= age
 }
 
+func (h *hsm) close(ctx context.Context) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.kms != nil {
+		_ = h.kms.Close(ctx)
+		h.kms, h.conf = nil, nil
+	}
+}
+
 // newKMS is replaced in tests.
 var newKMS = func() kms.KMS { return pkcs11.New(pkcs11.WithAliasesFromEnv()) }
 
-func (h *hsm) module(ctx context.Context, c *pkcs11Config) (kms.KMS, error) {
+func (h *hsm) module(ctx context.Context, s Store, c *pkcs11Config) (kms.KMS, error) {
 	if c == nil || c.Lib == "" {
 		return nil, refuse("no PKCS#11 module is configured on this mount (config pkcs11_lib)")
 	}
-	want, err := json.Marshal(c)
+	encoded, err := json.Marshal(c)
 	if err != nil {
 		return nil, err
 	}
+	hash := sha256.Sum256(encoded)
+	want := hash[:]
+	wipe(encoded)
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -106,11 +117,15 @@ func (h *hsm) module(ctx context.Context, c *pkcs11Config) (kms.KMS, error) {
 
 	if h.refusedPIN != nil && bytes.Equal(h.refusedPIN, want) {
 		return nil, fmt.Errorf("the token refused the configured PIN; not trying it again. " +
-			"Correct config pkcs11_pin, or reload the plugin if the token was fixed")
+			"Set config pkcs11_pin again once the PIN or the token is fixed")
 	}
 
+	pin, err := c.loadPIN(ctx, s)
+	if err != nil {
+		return nil, err
+	}
 	m := newKMS()
-	conf := kms.ConfigMap{"lib": c.Lib, "pin": c.PIN}
+	conf := kms.ConfigMap{"lib": c.Lib, "pin": pin}
 	if c.TokenLabel != "" {
 		conf["token_label"] = c.TokenLabel
 	}
@@ -129,8 +144,8 @@ func (h *hsm) module(ctx context.Context, c *pkcs11Config) (kms.KMS, error) {
 
 // open finds the key's object on the token and checks that it is the key the
 // entry was created with.
-func (h *hsm) open(ctx context.Context, c *pkcs11Config, name string, k *keyEntry) (keySigner, error) {
-	m, err := h.module(ctx, c)
+func (h *hsm) open(ctx context.Context, s Store, c *pkcs11Config, name string, k *keyEntry) (keySigner, error) {
+	m, err := h.module(ctx, s, c)
 	if err != nil {
 		return nil, err
 	}
@@ -189,5 +204,3 @@ func (k *hsmKey) Sign(ctx context.Context, msg []byte) ([]byte, error) {
 	}
 	return sig, nil
 }
-
-func (k *hsmKey) Close() {}

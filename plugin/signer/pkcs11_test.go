@@ -1,5 +1,3 @@
-//go:build cgo
-
 package signer
 
 import (
@@ -22,6 +20,7 @@ type fakeToken struct {
 	priv          ed25519.PrivateKey
 	opens, closes int
 	openErr       error
+	pin           string // of the last login
 }
 
 type fakeModule struct {
@@ -31,8 +30,9 @@ type fakeModule struct {
 	findErr error
 }
 
-func (m *fakeModule) Open(context.Context, *kms.OpenOptions) error {
+func (m *fakeModule) Open(_ context.Context, o *kms.OpenOptions) error {
 	m.token.opens++
+	m.token.pin, _ = o.ConfigMap["pin"].(string)
 	return m.token.openErr
 }
 func (m *fakeModule) Close(context.Context) error { m.token.closes++; return nil }
@@ -161,4 +161,67 @@ func TestHSMTriesARefusedPINOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustSign(t, b, s, token.priv.Public().(ed25519.PublicKey), "prevote")
+}
+
+// The PIN is stored on its own and read only to log in.
+func TestPINIsReadOnlyToLogIn(t *testing.T) {
+	b, mem, token := setupHSM(t)
+	pub := token.priv.Public().(ed25519.PublicKey)
+	s := &watched{memStorage: mem}
+	if strings.Contains(string(mem.data[configKey]), `"pin":`) {
+		t.Fatalf("the config holds the PIN: %s", mem.data[configKey])
+	}
+	mustSign(t, b, s, pub, "prevote")
+	if s.took("get " + pinKey) {
+		t.Fatal("the PIN was read without a login")
+	}
+	b.hsm.drop(context.Background(), b.hsm.kms)
+	mustSign(t, b, s, pub, "precommit")
+	if !s.took("get "+pinKey) || token.pin != "1" {
+		t.Fatalf("logged in with PIN %q", token.pin)
+	}
+
+	// Other changes keep the PIN; removing it or the module deletes it
+	ctx := context.Background()
+	for _, step := range []struct {
+		change args
+		stored bool
+	}{
+		{args{"allow_import": true}, true},
+		{args{"pkcs11_pin": ""}, false},
+		{args{"pkcs11_pin": "2"}, true},
+		{args{"pkcs11_lib": ""}, false},
+	} {
+		cfg, err := b.writeConfig(ctx, mem, step.change)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if set, _ := cfg["pkcs11_pin_set"].(bool); set != step.stored || (mem.data[pinKey] != nil) != step.stored {
+			t.Fatalf("after %v: %v, stored %v", step.change, cfg, mem.data[pinKey] != nil)
+		}
+	}
+}
+
+// A configuration from before the PIN had its own entry works, and the next
+// config write moves the PIN.
+func TestOlderConfigWithPIN(t *testing.T) {
+	b, s, token := setupHSM(t)
+	pub := token.priv.Public().(ed25519.PublicKey)
+	s.data[configKey] = []byte(`{"pkcs11":{"lib":"hsm","token_label":"t","pin":"7"}}`)
+	delete(s.data, pinKey)
+	mustSign(t, b, s, pub, "prevote")
+	if token.pin != "7" {
+		t.Fatalf("logged in with PIN %q", token.pin)
+	}
+	if err := second(b.writeConfig(context.Background(), s, args{"allow_import": true})); err != nil {
+		t.Fatal(err)
+	}
+	if s.data[pinKey] == nil || strings.Contains(string(s.data[configKey]), `"pin":`) {
+		t.Fatal("the PIN was not moved")
+	}
+	token.pin = ""
+	mustSign(t, b, s, pub, "precommit")
+	if token.pin != "7" {
+		t.Fatalf("logged in with PIN %q", token.pin)
+	}
 }

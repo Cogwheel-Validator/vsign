@@ -57,8 +57,8 @@ type Route struct {
 	Handlers map[Op]Handler
 }
 
-// SealWrapPrefixes lists the storage prefixes that hold key material.
-var SealWrapPrefixes = []string{keyPrefix, configKey}
+// SealWrapPrefixes lists the storage prefixes that hold key material or a PIN.
+var SealWrapPrefixes = []string{keyPrefix, configKey, pinKey}
 
 // RootPaths lists the API paths that need the sudo capability in addition to
 // the usual ones.

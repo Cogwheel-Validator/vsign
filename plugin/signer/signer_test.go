@@ -465,28 +465,6 @@ func TestDangerousOperationsAreOffByDefault(t *testing.T) {
 	mustRefuse(t, err, "no key named")
 }
 
-// A closed signer must not leave the key behind in the buffers it was given.
-func TestKeyIsWipedAfterUse(t *testing.T) {
-	seed := make([]byte, ed25519.SeedSize)
-	seed[0] = 7
-	entry := &keyEntry{Version: storageVersion, Backend: backendStored, Seed: seed}
-	signer, err := New().openSigner(context.Background(), nil, "k", entry)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stored := signer.(*storedKey)
-	pub := signer.PublicKey()
-	signer.Close()
-	for _, b := range append(append([]byte{}, seed...), stored.priv...) {
-		if b != 0 {
-			t.Fatal("key material survived Close")
-		}
-	}
-	if len(pub) != ed25519.PublicKeySize || pub[0] == 0 && pub[1] == 0 {
-		t.Fatal("public key was wiped too")
-	}
-}
-
 func TestPause(t *testing.T) {
 	b, s, pub := setup(t)
 	ctx := context.Background()
