@@ -1,10 +1,12 @@
 # Example vsignd configuration. Generate one with `vsignd init <dir>`.
+# Relative file paths are relative to this file.
 
 ## Chains
 
 [[chain]]
 id = "cosmoshub-4"
 key_format = { type = "bech32", consensus_key_prefix = "cosmosvalconspub" }
+# gno.land: key_format = { type = "gno" } prints the gpub1... key gnoland logs and the valoper realm takes
 # Must exist before the first start: `vsignd state init -c vsign.toml --chain-id cosmoshub-4 --height <chain height + 1>`.
 # A relative path is relative to this file.
 state_file = "state/cosmoshub-4-consensus.json"
@@ -30,7 +32,7 @@ addr = "https://bao.example.com:8200"
 # ca_cert = "secrets/openbao-ca.pem"
 # namespace = "my-namespace"
 # mount = "signer"
-# timeout_ms = 500
+# timeout_ms = 500  # at most about half the block time, and never above 3000
 auth = { method = "approle", role_id = "REPLACE-WITH-ROLE-ID", secret_id_file = "secrets/openbao-secret-id" }
 # auth = { method = "token", token_file = "/run/openbao-agent/token" }
 signing_keys = [

@@ -71,7 +71,7 @@ struct OpenBaoClient {
     mount: String,
     auth: AuthConfig,
     token: Mutex<Zeroizing<String>>,
-    /// Overall time a request may take, re-logins and the retry included
+    /// Overall time a request may take, re-logins and retries included
     timeout: Duration,
     /// Set after an AppRole login while another one would not help, to limit re-logins
     login_pause: Mutex<Option<LoginPause>>,
@@ -92,8 +92,12 @@ struct LoginPause {
     reason: String,
 }
 
-/// Retry a failed request once only if at least this much of its deadline is left
+/// Retry a failed request only if at least this much of its deadline is left for it
 const MIN_RETRY_BUDGET: Duration = Duration::from_millis(50);
+
+/// Pause before the first retry. It doubles with each one, up to `MAX_RETRY_PAUSE`.
+const FIRST_RETRY_PAUSE: Duration = Duration::from_millis(50);
+const MAX_RETRY_PAUSE: Duration = Duration::from_millis(200);
 
 /// A request that failed, and whether repeating it is safe and might help
 struct Failure {
@@ -275,7 +279,7 @@ impl OpenBaoClient {
     /// Decide from the outcome of a login how long not to try another.
     ///
     /// A connection failure or a server error is over as soon as the server is back, so it
-    /// causes no pause: nothing was signed in the meantime, and each vote tries at most twice.
+    /// causes no pause: `request` already waits between its attempts.
     fn pause_logins(&self, result: &Result<(u16, Value), Failure>) {
         let (pause, reason) = match result {
             Ok((200..300, _)) => (
@@ -382,7 +386,7 @@ impl OpenBaoClient {
             None => headers!(self.agent.get(&url)).call(),
         }
         .map_err(|e| Failure {
-            retryable: matches!(e, ureq::Error::Io(_) | ureq::Error::ConnectionFailed),
+            retryable: is_connection_failure(&e),
             error: format!("request to `{url}` failed: {e}").into(),
         })?;
 
@@ -395,11 +399,10 @@ impl OpenBaoClient {
             });
         }
         // A login response holds a token
-        let text = Zeroizing::new(
-            resp.body_mut()
-                .read_to_string()
-                .map_err(|e| format!("failed to read response from `{url}`: {e}"))?,
-        );
+        let text = Zeroizing::new(resp.body_mut().read_to_string().map_err(|e| Failure {
+            retryable: is_connection_failure(&e),
+            error: format!("failed to read response from `{url}`: {e}").into(),
+        })?);
 
         // OpenBao returns `204 No Content` for some successful requests
         let json = if text.trim().is_empty() {
@@ -415,25 +418,25 @@ impl OpenBaoClient {
 
     /// Send an authenticated request, logging in again if OpenBao rejects the token.
     ///
-    /// Everything, a re-login and one retry of a connection failure or server error
-    /// included, happens within the configured `timeout_ms`. Retrying is safe for every
-    /// request vsign makes: for the same bytes the signer plugin returns what it already
-    /// signed.
+    /// Connection failures and server errors are retried for as long as the configured
+    /// `timeout_ms` allows, which covers everything, a re-login included. A refusal or a
+    /// request that ran out of time is not. Retrying is safe for every request vsign
+    /// makes: for the same bytes the signer plugin returns what it already signed.
     fn request(&self, path: &str, body: Option<&Value>) -> Result<Value, BoxError> {
         let deadline = Instant::now() + self.timeout;
-        let mut retried = false;
+        let mut pause = FIRST_RETRY_PAUSE;
 
         loop {
             match self.request_once(path, body, deadline) {
                 Ok(resp) => return Ok(resp),
                 Err(failure)
                     if failure.retryable
-                        && !retried
                         && deadline.saturating_duration_since(Instant::now())
-                            >= MIN_RETRY_BUDGET =>
+                            >= pause + MIN_RETRY_BUDGET =>
                 {
-                    warn!("retrying once: {}", failure.error);
-                    retried = true;
+                    warn!("retrying in {} ms: {}", pause.as_millis(), failure.error);
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).min(MAX_RETRY_PAUSE);
                 }
                 Err(failure) => return Err(failure.error),
             }
@@ -466,6 +469,11 @@ impl OpenBaoClient {
 
         Ok(check_status(status, resp)?)
     }
+}
+
+/// Whether the connection failed or broke, as opposed to running out of time
+fn is_connection_failure(e: &ureq::Error) -> bool {
+    matches!(e, ureq::Error::Io(_) | ureq::Error::ConnectionFailed)
 }
 
 /// Turn a non-2xx response into an error containing OpenBao's error messages
@@ -1029,34 +1037,96 @@ mod tests {
         PluginSigningKey::new(client, &key_config, &registry).unwrap();
     }
 
-    #[test]
-    fn whole_request_stays_within_the_timeout_and_retries_once() {
-        let key = test_key();
-        let plugin = mock_plugin(&key, vec![(6, false)]);
+    /// A plugin whose sign requests answer with `status` for the first `failures` attempts,
+    /// a client with this timeout, and the number of attempts so far
+    fn failing_plugin(
+        failures: usize,
+        status: u16,
+        timeout_ms: u64,
+        dir: &tempfile::TempDir,
+    ) -> (PluginSigningKey, Arc<Mutex<usize>>) {
+        let plugin = mock_plugin(&test_key(), vec![(6, false)]);
         let attempts = Arc::new(Mutex::new(0));
         let mock = MockBao::start({
-            let (plugin_addr, attempts) = (plugin.addr.clone(), attempts.clone());
-            move |req| match req.path.as_str() {
-                "/v1/signer/sign/val" => {
+            let attempts = attempts.clone();
+            move |req| {
+                if req.path == "/v1/signer/sign/val" {
                     let mut attempts = attempts.lock().unwrap();
                     *attempts += 1;
-                    if *attempts == 1 {
-                        (500, json!({ "errors": ["storage busy"] }))
-                    } else {
-                        forward(&plugin_addr, req)
+                    if *attempts <= failures {
+                        return (status, json!({ "errors": ["storage busy"] }));
                     }
                 }
-                _ => forward(&plugin_addr, req),
+                forward(&plugin.addr, req)
+            }
+        });
+
+        let registry = plugin_registry(dir, Some(mark("gen-1", 5)));
+        let (auth, _) = token_auth(dir, "s.abc");
+        let mut config = config(&mock.addr, auth);
+        config.timeout_ms = timeout_ms;
+        let client = Arc::new(OpenBaoClient::new(&config).unwrap());
+        let (key, _) = PluginSigningKey::new(client, &plugin_key_config(CHAIN), &registry).unwrap();
+        (key, attempts)
+    }
+
+    #[test]
+    fn server_errors_are_retried_until_one_attempt_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (key, attempts) = failing_plugin(3, 503, 5000, &dir);
+        key.sign_consensus(b"vote", None).unwrap();
+        assert_eq!(*attempts.lock().unwrap(), 4);
+    }
+
+    #[test]
+    fn retries_end_with_the_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let (key, attempts) = failing_plugin(usize::MAX, 503, 500, &dir);
+        let started_at = Instant::now();
+        assert!(key.sign_consensus(b"vote", None).is_err());
+        let took = started_at.elapsed();
+        assert!(took <= Duration::from_millis(550), "took {took:?}");
+        // The pauses are 50, 100 and 200 ms; the next one would not fit
+        let attempts = *attempts.lock().unwrap();
+        assert!((2..=4).contains(&attempts), "{attempts} attempts");
+    }
+
+    #[test]
+    fn refusals_are_not_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let (key, attempts) = failing_plugin(usize::MAX, 400, 5000, &dir);
+        assert!(key.sign_consensus(b"vote", None).is_err());
+        assert_eq!(*attempts.lock().unwrap(), 1);
+    }
+
+    /// The first answer breaks off in the middle, although the request went through
+    #[test]
+    fn a_connection_lost_during_the_answer_is_retried() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let bodies = [
+                r#"{"sealed":false,"version":"2.7.4"}"#,
+                r#"{"data":"#, // shorter than its Content-Length
+                r#"{"data":{"ok":true}}"#,
+            ];
+            for (stream, body) in listener.incoming().flatten().zip(bodies) {
+                let mut stream = stream;
+                let _ = stream.read(&mut [0u8; 4096]).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    if body.len() < 10 { 20 } else { body.len() }
+                )
+                .unwrap();
             }
         });
 
         let dir = tempfile::tempdir().unwrap();
-        let registry = plugin_registry(&dir, Some(mark("gen-1", 5)));
-        let signing_key = load_plugin_key(&mock, &dir, &registry).unwrap();
-
-        // A 500 is retried once, and the retry succeeds
-        signing_key.sign_consensus(b"vote", None).unwrap();
-        assert_eq!(*attempts.lock().unwrap(), 2);
+        let (auth, _) = token_auth(&dir, "s.abc");
+        let client = OpenBaoClient::new(&config(&addr, auth)).unwrap();
+        let resp = client.request("signer/keys/val", None).unwrap();
+        assert_eq!(resp["data"]["ok"], true);
     }
 
     #[test]

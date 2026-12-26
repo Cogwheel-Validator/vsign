@@ -10,10 +10,11 @@ const DEFAULT_MOUNT: &str = "signer";
 /// Default mount point of the AppRole auth method
 const DEFAULT_APPROLE_MOUNT: &str = "approle";
 
-/// Default timeout for a single request to OpenBao, in milliseconds.
+/// Default time for one signature, retries included, in milliseconds.
 ///
-/// A signature that arrives after the consensus round moved on is a missed vote anyway, so
-/// this stays well below CometBFT's round timeouts.
+/// The validator node does nothing else in consensus while it waits for its signer, so this
+/// must be short compared to the chain's block time: about half of it, and never above 3 s,
+/// because CometBFT gives up on the signer after 5 s. 500 ms suits chains with 1 s blocks.
 const DEFAULT_TIMEOUT_MS: u64 = 500;
 
 /// The (optional) `[[providers.openbao]]` config section
@@ -39,7 +40,7 @@ pub struct OpenBaoConfig {
     #[serde(default = "default_mount")]
     pub mount: String,
 
-    /// Per-request timeout in milliseconds (default: 500)
+    /// Time for one signature in milliseconds, retries included (default: 500)
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
 

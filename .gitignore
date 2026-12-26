@@ -15,3 +15,9 @@ tmkms.toml
 
 # Local testnet runs
 /testnet/.work/
+
+# Release build output (just release)
+/dist/
+secrets/
+__pycache__
+vsign.toml
