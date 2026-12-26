@@ -17,6 +17,7 @@ Standard library only.
 
 import argparse
 import base64
+import collections
 import hashlib
 import json
 import pathlib
@@ -26,7 +27,8 @@ import sys
 import time
 import urllib.request
 
-STALL_SECONDS = 120
+STALL_SECONDS = 180  # the chain also stops while two validators are down
+RECOVERED_BLOCKS = 20
 FLAG_NAMES = {1: "absent", 2: "commit", 3: "nil"}
 
 
@@ -77,6 +79,13 @@ def commit_votes(last_commit):
             for v in last_commit.get("precommits") or [] if v and v.get("validator_address")}
 
 
+def commit_round(last_commit):
+    """Round of the commit; tm2 has it only in the precommits."""
+    last_commit = last_commit or {}
+    votes = [last_commit] + [v for v in last_commit.get("precommits") or [] if v]
+    return max(int(v.get("round") or 0) for v in votes)
+
+
 def validator_set(base, height=None):
     query = f"?height={height}&per_page=100" if height else "?per_page=100"
     return {v["address"]: int(v["voting_power"]) for v in rpc(base, f"/validators{query}")["validators"]}
@@ -110,6 +119,8 @@ def run(args):
                     "proposer": names.get(block["header"]["proposer_address"], block["header"]["proposer_address"]),
                     # who signed the commit of the previous block
                     "signed": {names.get(a, a): flag for a, flag in commit_votes(block["last_commit"]).items()},
+                    # 0 if the previous block was decided in the first round
+                    "round": commit_round(block["last_commit"]),
                     "evidence": evidence,
                 }
                 for name in set(names.values()) - set(record["signed"]):
@@ -133,6 +144,12 @@ def run(args):
                 failures.append(f"{names[addr]} went from power {power} to {end_set.get(addr, 0)}")
     except Exception as e:
         failures.append(f"could not read the validator set at the end: {e}")
+
+    # The faults end two minutes before this: by now everybody signs again
+    signed = collections.deque((json.loads(line)["signed"] for line in open(work / "blocks.jsonl")), RECOVERED_BLOCKS)
+    for name in sorted(set(names.values())):
+        if not any(votes.get(name) == "commit" for votes in signed):
+            failures.append(f"{name} signed none of the last {len(signed)} blocks")
 
     (work / "monitor-failures.json").write_text(json.dumps(failures))
     return 1 if failures else 0
@@ -233,6 +250,7 @@ def report(args):
         "from_height": blocks[0]["height"] if blocks else None,
         "to_height": blocks[-1]["height"] if blocks else None,
         "evidence": sum(len(b["evidence"]) for b in blocks),
+        "rounds": collections.Counter(b.get("round", 0) for b in blocks),
         "conflicting_votes": conflicts,
         "validators": validators,
         "vsignd": vsignd_logs(work) if (work / "logs").exists() else {},
@@ -244,7 +262,8 @@ def report(args):
     (work / "report.json").write_text(json.dumps(result, indent=2))
 
     print(f"\n{work.name}: {result['blocks']} blocks ({result['from_height']}..{result['to_height']}), "
-          f"evidence: {result['evidence']}")
+          f"evidence: {result['evidence']}, blocks by round: "
+          + ", ".join(f"{r}: {n}" for r, n in sorted(result["rounds"].items())))
     for name in sorted(validators):
         v = validators[name]
         print(f"  {name:9} missed {v['missed']:5} ({v['missed_pct']}%)  nil {v['nil']:5} ({v['nil_pct']}%)  "
@@ -255,6 +274,7 @@ def report(args):
               f"  refusals {s['refusals']}  errors {s['errors']}")
     for name, counts in result["plugin"].items():
         print(f"  {name} plugin requests since its last restart: {counts}")
+    print(f"  restarts by the operator because the chain was stuck: {sum('operator:' in e['event'] for e in chaos)}")
     for e in chaos:
         print(f"  chaos at {e['height']}: {e['event']}")
     print("PASSED" if not failures else "FAILED:\n  " + "\n  ".join(failures))
