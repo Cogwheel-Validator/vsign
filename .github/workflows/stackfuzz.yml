@@ -1,0 +1,47 @@
+name: Stack fuzzing
+
+# Longer runs than on pull requests, with new random faults every night. The
+# seed is in the output; run.sh takes it with -seed.
+on:
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: How long to fuzz each key type
+        type: string
+        default: "30m"
+  schedule:
+    - cron: "0 2 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    strategy:
+      fail-fast: false
+      matrix:
+        key: [ed25519, mldsa65, pkcs11]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: testnet/stackfuzz/go.mod
+          cache-dependency-path: testnet/stackfuzz/go.sum
+      - uses: dtolnay/rust-toolchain@stable
+      - run: testnet/stackfuzz/run.sh "$KEY" -duration "$DURATION"
+        env:
+          KEY: ${{ matrix.key }}
+          DURATION: ${{ inputs.duration || '30m' }}
+
+  failover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: plugin/go.mod
+          cache-dependency-path: plugin/go.sum
+      - run: plugin/scripts/failover-test.py --faults 100

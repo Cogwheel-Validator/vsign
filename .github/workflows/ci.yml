@@ -75,6 +75,11 @@ jobs:
         with:
           go-version-file: plugin/go.mod
           cache-dependency-path: plugin/go.sum
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: plugin/third_party
+          key: openssl-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('plugin/scripts/openssl.sh') }}
+      - run: scripts/openssl.sh
       - run: test -z "$(gofmt -l .)"
       - run: go vet ./...
       - run: go test -race ./...
@@ -82,3 +87,40 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: VSIGN_RUST_CLIENT=1 scripts/integration.sh
       - run: scripts/pkcs11-test.sh
+      - run: scripts/memory-test.sh
+
+  failover:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: plugin
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: plugin/go.mod
+          cache-dependency-path: plugin/go.sum
+      - run: scripts/failover-test.py
+      - run: scripts/broken-plugins-test.sh
+
+  stackfuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: testnet/stackfuzz/go.mod
+          cache-dependency-path: testnet/stackfuzz/go.sum
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: plugin/third_party
+          key: openssl-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('plugin/scripts/openssl.sh') }}
+      - run: plugin/scripts/openssl.sh
+      - run: test -z "$(gofmt -l .)" && go vet ./... && go test ./...
+        working-directory: testnet/stackfuzz
+      - run: testnet/stackfuzz/run.sh all -duration 45s -seed 1
+      - name: The fuzzer notices a plugin without the conflict check
+        run: |
+          VSIGN_BROKEN=skip-conflict-check testnet/stackfuzz/run.sh ed25519 -duration 45s -seed 1 | tee out.txt || true
+          grep -q "DOUBLE SIGN" out.txt

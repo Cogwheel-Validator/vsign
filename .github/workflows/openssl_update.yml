@@ -1,0 +1,27 @@
+name: OpenSSL update
+
+# The signer plugin links its own OpenSSL, so system updates don't fix it. This
+# fails when the pinned release (plugin/scripts/openssl.sh) is not the newest
+# patch release of its series.
+on:
+  workflow_dispatch: { }
+  schedule:
+    - cron: "0 7 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - run: |
+          pinned="$(plugin/scripts/openssl.sh --version)"
+          latest="$(git ls-remote --tags https://github.com/openssl/openssl "openssl-${pinned%.*}.*" \
+            | sed -n 's|.*refs/tags/openssl-\([0-9.]*\)$|\1|p' | sort -V | tail -1)"
+          echo "pinned $pinned, latest $latest" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ -z "$latest" || "$pinned" != "$latest" ]]; then
+            echo "::error::update plugin/scripts/openssl.sh and internal/ossl/ossl.go to OpenSSL $latest"
+            exit 1
+          fi
