@@ -1,0 +1,4 @@
+-xc
+-I../../third_party/openssl-4.1.1/include
+-Wall
+-Wextra
