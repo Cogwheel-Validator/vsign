@@ -12,7 +12,10 @@
 #   node3  vsignd + one OpenBao, key on a SoftHSM token
 # vsignd talks to its node over a unix socket and to its OpenBao over loopback (it
 # shares the network of the OpenBao or load balancer container), with
-# timeout_ms=400.
+# timeout_ms=2000. That is more than the docs advise for such short blocks, but a
+# vote the plugin signed and vsignd gave up on is lost: restarted, the node may
+# ask for another vote, which the plugin refuses. With two validators like that
+# the chain is stuck for good, and all four here share one machine that stalls.
 #
 # gnoland (gno.land on tm2) isn't a Cosmos SDK chain: its validator set goes
 # straight into genesis.json, its nodes take vsignd's connection through their
@@ -29,7 +32,8 @@
 # rounds, signing latency and refusals per validator. The run fails if any
 # double-sign evidence lands on chain, a validator loses its power or does not
 # sign again after the faults, or the chain stops for good. It also counts how often
-# the nodes had to be restarted because the chain was stuck (see chaos.sh).
+# the nodes had to be restarted because the chain was stuck, with or without
+# chaos (see operator in chaos.sh).
 set -euo pipefail
 
 usage="usage: testnet/run.sh <celestia|atomone|simd|gnoland> [--minutes N] [--seed N] [--no-chaos] [--keep] [--no-build]"
@@ -324,7 +328,7 @@ addr = "unix:///sock/privval.sock"
 
 [[providers.openbao]]
 addr = "http://127.0.0.1:8200"
-timeout_ms = 400
+timeout_ms = 2000
 auth = { method = "token", token_file = "/data/token" }
 signing_keys = [{ chain_id = "$CHAIN_ID", key_name = "val", expected_public_key = "$pub" }]
 CFG
@@ -536,7 +540,10 @@ main() {
     --pub "node1=$(cat "$work/pub1")" --pub "node2=$(cat "$work/pub2")" --pub "node3=$(cat "$work/pub3")" \
     --minutes "$minutes" --start "$start_height" &
   monitor_pid=$!
-  if [[ $chaos == 1 ]]; then chaos_run & chaos_pid=$!; fi
+  # Without faults the chain can still get stuck, when a slow machine makes two
+  # signers miss the same vote: the operator watches those runs too
+  if [[ $chaos == 1 ]]; then chaos_run & chaos_pid=$!
+  else operator "$(($(date +%s) + minutes * 60))" & chaos_pid=$!; fi
 
   local status=0
   wait "$monitor_pid" || status=$?

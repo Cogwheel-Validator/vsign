@@ -126,8 +126,9 @@ duplicates() { # end time
 
 # CometBFT never asks again for a vote that its signer answered with an error. If
 # two validators lose their vote for the same step that way, nobody can go on
-# until a node restarts and signs again from its log. An operator would do that;
-# the report counts how often it was needed.
+# until a node restarts and signs again from its log. Faults do that, and so does
+# a machine that stalls for longer than vsignd's timeout_ms. An operator would
+# restart the nodes; the report counts how often it was needed.
 operator() { # end time
   local h last="" since
   since="$(date +%s)"

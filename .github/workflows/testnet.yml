@@ -41,7 +41,8 @@ jobs:
         env:
           NETWORK: ${{ matrix.network }}
           MINUTES: ${{ inputs.minutes || '30' }}
-          CHAOS: ${{ inputs.chaos == false && '--no-chaos' || '' }}
+          # Scheduled runs have no inputs, and null == false is true
+          CHAOS: ${{ github.event_name == 'workflow_dispatch' && !inputs.chaos && '--no-chaos' || '' }}
       - name: Summary
         if: always()
         run: |
