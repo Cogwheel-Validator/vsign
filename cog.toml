@@ -1,2 +1,2 @@
-scopes = ["ci", "repo", "kms", "plugin"]
+scopes = ["ci", "repo", "kms", "plugin", "testnet"]
 ignore_merge_commits = true

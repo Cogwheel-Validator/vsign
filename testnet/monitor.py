@@ -111,7 +111,10 @@ def run(args):
             except Exception:  # node0 briefly unreachable: keep trying until the stall limit
                 latest = next_height - 1
             while next_height <= latest:
-                block = rpc(args.rpc, f"/block?height={next_height}")["block"]
+                try:
+                    block = rpc(args.rpc, f"/block?height={next_height}")["block"]
+                except Exception:  # node0 went away: ask for the same height again later
+                    break
                 evidence = (block.get("evidence") or {}).get("evidence") or []
                 record = {
                     "height": next_height,
